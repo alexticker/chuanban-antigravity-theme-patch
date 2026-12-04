@@ -291,17 +291,9 @@ try {
     assert.ok(installSrc.includes('executeClientRelaunchCore'), 'install.mjs must auto-relaunch idle unflagged client during external terminal install');
 
     const runtimeSrc = fs.readFileSync(path.join(ROOT, 'core', 'runtime.js'), 'utf8');
-    assert.ok(runtimeSrc.includes('isStaleLegacyRootTabId'), 'runtime.js must bypass and auto-close legacy v6.2.0 __/ sidecar tabs (O-W622-3)');
-
-    const enRoot = path.resolve(ROOT, '..', 'chuanban-antigravity-theme');
-    if (fs.existsSync(path.join(enRoot, 'core', 'daemon.mjs'))) {
-      const enDaemon = fs.readFileSync(path.join(enRoot, 'core', 'daemon.mjs'), 'utf8');
-      const enInstall = fs.readFileSync(path.join(enRoot, 'install.mjs'), 'utf8');
-      const enRuntime = fs.readFileSync(path.join(enRoot, 'core', 'runtime.js'), 'utf8');
-      assert.ok(enDaemon.includes('hasSustainedConversationWalActivity') && enDaemon.includes('hasUnreachedConfiguredChannel') && enDaemon.includes('prev.seenAtMs < procBirthMs'), 'EN daemon.mjs must match M2 robustness state machine');
-      assert.ok(enInstall.includes('<Interval>PT1M</Interval>') && enInstall.includes('executeClientRelaunchCore') && enInstall.includes('$script:regPatched += $hkcuCmd') && enInstall.includes('antigravity\\\\shell\\\\open'), 'EN install.mjs must match M1/auto-takeover upgrades');
-      assert.ok(enRuntime.includes('isStaleLegacyRootTabId'), 'EN runtime.js must include O-W622-3 legacy __/ sidecar tab guard');
-    }
+    assert.ok(runtimeSrc.includes('ag-live-metrics-style'), 'runtime.js must mount #ag-live-metrics-style');
+    assert.ok(runtimeSrc.includes('__ag_render_metrics'), 'runtime.js must expose __ag_render_metrics');
+    assert.ok(!runtimeSrc.includes('CHUANBAN_THEMES_BUNDLE'), 'runtime.js must not include theme bundle');
   }
 
   console.log('PASS verify-step5-m1m2-robustness: all 7 M1/M2 level-triggered recovery & safety checks passed.');

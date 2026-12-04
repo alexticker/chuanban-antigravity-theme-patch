@@ -1,23 +1,13 @@
 {
   "enabled": true,
   "channel": "auto",
-  "preset": "morandi",
-  "darkPreset": "onyx",
-  "installedLocale": "zh-CN",
+  "metricsMode": "compact",
+  "metricsLocale": "zh-CN",
   "contextLimit": 256000,
   "modules": {
-    "i18n": true,
     "metrics": true,
-    "tokenAnalytics": true,
-    "perfShield": true,
-    "composerWaxSeal": true,
-    "deadlockHealer": true,
-    "coldBootHealer": true,
-    "zoomShortcuts": true,
     "cdpAutoRelaunch": true,
-    "updateCheck": true,
     "customCss": true,
     "customJs": true
-  },
-  "themeVars": {}
+  }
 }

@@ -1,18 +1,12 @@
 #!/usr/bin/env node
 /**
- * chuanban-antigravity-theme-patch · CDP Theme & Live Metrics Daemon (core/daemon.mjs)
+ * chuanban-antigravity-theme-patch (metrics-only edition) · CDP Live Metrics Daemon (core/daemon.mjs)
  *
- * 架构特性（v6.0.3）：
- * 1. 动态 Node 分级：
- *    - Node >= 22.0：完整启用昼夜双模式独立主题（浅色四预设 morandi / absolutely / meadow 等 + 深色 onyx / claude-warm / forest-night 三预设 + 外观「跟随系统」开关）、Google Sans Flex 原生西文引擎 × 更纱黑体 UI 精密字重桥接 + Anthropic Serif / 无衬线正文、输入框三态、2226条母语级汉化（含原生右键菜单跨隔离世界零 GC 汉化）、宿主独占指纹门禁、死锁与冷启动兜底包自愈及 2.33.0+ ~ 2.35.2+ CDP Opt-in 自动接力（M2 · SingletonLock/lockfile 零子进程空闲短路 + OS 分层启动参数与代理保留）。
- *    - Node >= 22.13：动态 `await import('node:sqlite')` 解锁底部实时会话指标胶囊（O(1) 增量尾行解析 + WSL2 双轨只读读取）；低版本优雅降级绝不崩溃。
- * 2. 模块化与热重载：
- *    - 周期性检测 `user/config.json`、`user/custom.css`、`user/i18n.override.json`、`user/custom.js` 的 mtime，
- *      用户或对方 Agent 修改 `user/` 层后 2.5 秒内自动重新构建签名并热更新至所有打开的 Antigravity 窗口。
- * 3. 双通道同进程共生：
- *    - 默认 `channel: "auto"` 同时探测 Stable 与 Insiders 调试端口（亦可通过 `--channel stable|insiders` 锁定单通道）。
- * 4. 安全模式隔离：
- *    - 支持 `--safe-mode` 启动参数，一键绕过 `user/` 改装层，仅加载 `core/` 黄金内核用于故障定界。
+ * 架构特性（基于上游 v6.3.0 精简，适配 Antigravity 2.38.0+）：
+ * 1. 仅保留实时上下文/会话遥测胶囊与悬浮详情卡（metrics），不修改 Antigravity 原生主题、字体、语言、右键菜单或设置界面。
+ * 2. Node >= 22.13 动态 `await import('node:sqlite')` 只读增量解析本地会话库（支持多窗格、/btw 支线、子 Agent 聚合及 WSL2 只读兼容；低版本优雅降级）。
+ * 3. 周期性检测 `user/config.json`、`user/custom.css`、`user/custom.js` 的 mtime，2.5 秒内自动热更新。
+ * 4. 支持 `channel: "auto"` 双通道探测、`--safe-mode`、`--once`、`--cleanup-only` 及 2.33.0+ CDP 自动接力（M2）。
  */
 
 import fs from 'node:fs';
@@ -22,14 +16,13 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CORE_DIR = path.join(ROOT_DIR, 'core');
 const USER_DIR = path.join(ROOT_DIR, 'user');
-const CACHE_DIR = path.join(ROOT_DIR, '.cache');
 
 // ============================================================================
 // 0. 动态探测 node:sqlite（Node >= 22.13 自动解锁，低版本优雅降级）
@@ -487,1252 +480,17 @@ function resolveActiveChannelEndpoints(channelMode = 'auto', userCfg = {}) {
 }
 
 // ============================================================================
-// 2. 动态构建注入载荷（支持 core/ + user/ 实时合并与热更新签名）
+// 2. 动态构建注入载荷（仅保留实时上下文指标胶囊与 user/ 热重载）
 // ============================================================================
-const BASE_VERSION = '20261204-v6.3.0';
+const BASE_VERSION = '20261204-v6.3.0-metrics-only';
 let cachedBundleSig = '';
 let cachedInjectScript = '';
-let cachedIframeInjectScript = '';
 let cachedPatchVersion = '';
 
-const UPDATE_CACHE_FILE = path.join(CACHE_DIR, 'update-check.json');
-const UPDATE_LOCK_FILE = path.join(CACHE_DIR, 'upgrade.lock');
-const UPDATE_LAST_RESULT_FILE = path.join(CACHE_DIR, 'last-upgrade-result.json');
-const UPDATE_UPGRADE_LOG_FILE = path.join(CACHE_DIR, 'last-upgrade.log');
-const UPDATE_LOOPBACK_TEST_FILE = path.join(CACHE_DIR, 'loopback-update-test.json');
-
-function readActiveUpgradeLock() {
-  try {
-    if (!fs.existsSync(UPDATE_LOCK_FILE)) return { active: false, pid: 0, phase: '' };
-    const st = fs.statSync(UPDATE_LOCK_FILE);
-    if (Date.now() - st.mtimeMs > 15 * 60 * 1000) return { active: false, pid: 0, phase: '' };
-    const parsed = JSON.parse(fs.readFileSync(UPDATE_LOCK_FILE, 'utf8'));
-    const pid = Number(parsed?.pid) || 0;
-    if (pid <= 0) return { active: false, pid: 0, phase: '' };
-    let alive = false;
-    try {
-      process.kill(pid, 0);
-      alive = true;
-    } catch (err) {
-      if (err && err.code === 'EPERM') alive = true;
-    }
-    if (!alive) return { active: false, pid: 0, phase: '' };
-    return { active: true, pid, phase: typeof parsed?.phase === 'string' ? parsed.phase : 'download' };
-  } catch {
-    return { active: false, pid: 0, phase: '' };
-  }
-}
-const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const UPDATE_CHECK_ERROR_BACKOFF_MS = 60 * 60 * 1000;
-const UPDATE_MANUAL_COOLDOWN_MS = 2000;
-const UPDATE_UPGRADE_COOLDOWN_MS = 10000;
-const UPDATE_UPGRADE_TIMEOUT_MS = 360000;
-const UPDATE_HOST_VERSION_TTL_MS = 10 * 60 * 1000;
-const UPDATE_INITIAL_DELAY_MS = 30 * 1000;
-const UPDATE_REPO_URL = 'https://github.com/Anarcadia/chuanban-antigravity-theme-patch';
-const UPDATE_OFFICIAL_R2_URL = 'https://img.chuanban.cc/themes/chuanban-antigravity/latest.json';
-const UPDATE_OFFICIAL_GH_URL = `${UPDATE_REPO_URL}/releases/latest/download/latest.json`;
-const UPDATE_OFFICIAL_GH_LATEST_URL = `${UPDATE_REPO_URL}/releases/latest`;
-let updateCheckInFlight = false;
-let updateUpgradeInFlight = false;
-let lastManualUpdateCheckAt = 0;
-let lastUpgradeTriggerAt = 0;
-let lastUpdateErrorAt = 0;
-let lastUpgradeError = '';
-let updateUpgradeWatchdog = null;
-let cachedHostAppVersions = { versions: null, probedAt: 0, promise: null };
-let updateCheckState = {
-  loaded: false,
-  checkedAt: null,
-  source: null,
-  latestVersion: null,
-  minAntigravityVersion: null,
-  minInsidersBuild: null,
-  minNodeVersion: null,
-  hostAppVersion: null,
-  dismissedVersion: null,
-  changelog: [],
-  bundleBytes: null,
-  releaseUrl: UPDATE_OFFICIAL_GH_LATEST_URL
-};
-
-function isDaemonLoopbackHttpUrl(urlStr) {
-  try {
-    const u = new URL(String(urlStr || '').trim());
-    return (
-      u.protocol === 'http:' &&
-      (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]')
-    );
-  } catch {
-    return false;
-  }
-}
-
-function withDaemonManifestCacheBust(urlStr) {
-  try {
-    const u = new URL(String(urlStr || '').trim());
-    if (u.protocol !== 'https:') return urlStr;
-    u.searchParams.set('_cb', String(Math.floor(Date.now() / 60000)));
-    return u.toString();
-  } catch {
-    return urlStr;
-  }
-}
-
-function readActiveDaemonLoopbackUpdateConfig() {
-  const validateOrigin = (raw) => {
-    const s = String(raw || '').trim().replace(/\/+$/, '');
-    const m = s.match(/^http:\/\/127\.0\.0\.1:(\d{4,5})$/);
-    if (!m) return null;
-    const port = Number(m[1]);
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) return null;
-    return `http://127.0.0.1:${port}`;
-  };
-  const envOrigin = validateOrigin(process.env.AG_LOOPBACK_UPDATE_ORIGIN);
-  if (envOrigin) {
-    return {
-      origin: envOrigin,
-      r2Url: `${envOrigin}/r2/latest.json`,
-      ghUrl: `${envOrigin}/gh/latest.json`,
-      ghLatestUrl: `${envOrigin}/gh/releases/latest`
-    };
-  }
-  try {
-    if (!fs.existsSync(UPDATE_LOOPBACK_TEST_FILE)) return null;
-    const parsed = JSON.parse(fs.readFileSync(UPDATE_LOOPBACK_TEST_FILE, 'utf8'));
-    const fileOrigin = validateOrigin(parsed?.origin);
-    if (!fileOrigin) return null;
-    const now = Date.now();
-    const exp = Number(parsed?.expiresAt || 0);
-    if (!Number.isFinite(exp) || exp <= now || exp - now > 3600 * 1000) return null;
-    const srvPid = Number(parsed?.serverPid || 0);
-    if (srvPid > 0) {
-      try {
-        process.kill(srvPid, 0);
-      } catch (e) {
-        if (!e || e.code !== 'EPERM') return null;
-      }
-    }
-    return {
-      origin: fileOrigin,
-      r2Url: `${fileOrigin}/r2/latest.json`,
-      ghUrl: `${fileOrigin}/gh/latest.json`,
-      ghLatestUrl: `${fileOrigin}/gh/releases/latest`
-    };
-  } catch {
-    return null;
-  }
-}
-
-function isAllowedOfficialUpdateUrl(urlStr, { allowLoopbackOrigin = null } = {}) {
-  try {
-    const u = new URL(String(urlStr || '').trim());
-    if (allowLoopbackOrigin && u.origin === allowLoopbackOrigin && isDaemonLoopbackHttpUrl(u.href)) {
-      return true;
-    }
-    if (u.protocol !== 'https:') return false;
-    if (u.hostname === 'img.chuanban.cc' && u.pathname.startsWith('/themes/chuanban-antigravity/')) return true;
-    if (
-      u.hostname === 'github.com' &&
-      (u.pathname === '/Anarcadia/chuanban-antigravity-theme-patch/releases' ||
-        u.pathname.startsWith('/Anarcadia/chuanban-antigravity-theme-patch/releases/'))
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function isAllowedOfficialReleasePageUrl(urlStr) {
-  try {
-    const u = new URL(String(urlStr || '').trim());
-    if (u.protocol !== 'https:' || u.hostname !== 'github.com') return false;
-    if (u.pathname === '/Anarcadia/chuanban-antigravity-theme-patch/releases') return true;
-    if (
-      u.pathname.startsWith('/Anarcadia/chuanban-antigravity-theme-patch/releases/') &&
-      !u.pathname.startsWith('/Anarcadia/chuanban-antigravity-theme-patch/releases/download/')
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function extractUpdateSemverTuple(verStr) {
-  const m = String(verStr || '').trim().match(/(\d+)\.(\d+)\.(\d+)/);
-  if (!m) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3])];
-}
-
-function compareUpdateSemverTuples(a, b) {
-  for (let i = 0; i < 3; i++) {
-    if (a[i] !== b[i]) return a[i] - b[i];
-  }
-  return 0;
-}
-
-function parseUpdateFullSemver(verStr) {
-  const cleaned = String(verStr || '')
-    .trim()
-    .replace(/-(?:en|stable|insiders|disabled)(?:-.*)?$/i, '')
-    .replace(/\+[0-9A-Za-z.-]+$/, '');
-  const m = cleaned.match(/(?:^|v)(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/i);
-  if (!m) return null;
-  return {
-    major: Number(m[1]),
-    minor: Number(m[2]),
-    patch: Number(m[3]),
-    prerelease: m[4] ? m[4].split('.') : []
-  };
-}
-
-function compareUpdateFullSemver(aStr, bStr) {
-  const a = parseUpdateFullSemver(aStr);
-  const b = parseUpdateFullSemver(bStr);
-  if (!a || !b) return 0;
-  if (a.major !== b.major) return a.major - b.major;
-  if (a.minor !== b.minor) return a.minor - b.minor;
-  if (a.patch !== b.patch) return a.patch - b.patch;
-  const preA = a.prerelease;
-  const preB = b.prerelease;
-  if (preA.length === 0 && preB.length === 0) return 0;
-  if (preA.length === 0) return 1;
-  if (preB.length === 0) return -1;
-  const len = Math.min(preA.length, preB.length);
-  for (let i = 0; i < len; i++) {
-    const sa = preA[i];
-    const sb = preB[i];
-    if (sa === sb) continue;
-    const numA = /^\d+$/.test(sa);
-    const numB = /^\d+$/.test(sb);
-    if (numA && numB) {
-      const diff = Number(sa) - Number(sb);
-      if (diff !== 0) return diff;
-    } else if (numA !== numB) {
-      return numA ? -1 : 1;
-    } else {
-      return sa > sb ? 1 : -1;
-    }
-  }
-  return preA.length - preB.length;
-}
-
-function isPatchUpdateNewer(currentVer, candidateVer) {
-  const cur = parseUpdateFullSemver(currentVer);
-  const cand = parseUpdateFullSemver(candidateVer);
-  if (!cur || !cand) return false;
-  return compareUpdateFullSemver(candidateVer, currentVer) > 0;
-}
-
-function isPatchMinVersionSatisfied(currentVer, minVer) {
-  if (!minVer || !currentVer) return true;
-  const cur = extractUpdateSemverTuple(currentVer);
-  const min = extractUpdateSemverTuple(minVer);
-  if (!cur || !min) return true;
-  return compareUpdateSemverTuples(cur, min) >= 0;
-}
-
-const INSIDERS_TIMESTAMP_VER_RE = /^1\.0\.(20\d{12})(?:\.\d+)?(?:[-+].*)?$/;
-const DEFAULT_MIN_INSIDERS_BUILD = '20261101000000';
-
-function normalizeInsidersBuildFloor(raw) {
-  if (typeof raw !== 'string') return null;
-  const s = raw.trim();
-  return /^\d{14}$/.test(s) ? s : null;
-}
-
-function isHostAppVersionCompatible(hostVer, minVer, minInsidersBuild = null, channel = null) {
-  if (!minVer || !hostVer) return true;
-  const raw = String(hostVer).trim();
-  if (!raw) return true;
-  const insidersMatch = raw.match(INSIDERS_TIMESTAMP_VER_RE);
-  if (insidersMatch) {
-    const floor = normalizeInsidersBuildFloor(minInsidersBuild) || DEFAULT_MIN_INSIDERS_BUILD;
-    return insidersMatch[1] >= floor;
-  }
-  // Fail-open for unrecognized non-semver Insiders version schemes (e.g. non-macOS builds) instead of comparing against Stable semver floor
-  if (channel === 'insiders' && !/^(?:[2-9]|\d{2,})\.\d+/.test(raw)) {
-    return true;
-  }
-  return isPatchMinVersionSatisfied(raw, minVer);
-}
-
-function evaluateHostAppCompatibility({
-  channel = 'auto',
-  channelVersions = null,
-  activeChannels = [],
-  fallbackVersion = null,
-  minAntigravityVersion = null,
-  minInsidersBuild = null
-} = {}) {
-  const normChannel = channel === 'stable' || channel === 'insiders' ? channel : 'auto';
-  const versions = channelVersions && typeof channelVersions === 'object' ? channelVersions : {};
-  const checkSingle = (ch, ver) => ({
-    channel: ch,
-    version: ver || null,
-    compatible: isHostAppVersionCompatible(ver, minAntigravityVersion, minInsidersBuild, ch)
-  });
-
-  if (normChannel === 'stable' || normChannel === 'insiders') {
-    const explicitVer = versions[normChannel] || null;
-    if (explicitVer) return checkSingle(normChannel, explicitVer);
-    // Only use cached fallback when no fresh per-channel probe exists yet.
-    const hasProbe = Object.prototype.hasOwnProperty.call(versions, normChannel);
-    return checkSingle(normChannel, hasProbe ? null : fallbackVersion);
-  }
-
-  const installed = ['stable', 'insiders'].filter((ch) => Boolean(versions[ch]));
-  if (installed.length === 0) {
-    return checkSingle('auto', fallbackVersion);
-  }
-  const activeSet = new Set(Array.isArray(activeChannels) ? activeChannels : []);
-  const running = installed.filter((ch) => activeSet.has(ch));
-  const targetChannels = running.length > 0 ? running : installed;
-  const checks = targetChannels.map((ch) => checkSingle(ch, versions[ch]));
-  // Shared core/ must be safe for all targeted channels (all running channels, or all installed channels when idle)
-  return checks.find((c) => !c.compatible) || checks[0];
-}
-
-function formatHostIncompatibleError(version, minAntigravityVersion, minInsidersBuild = null) {
-  const raw = String(version || '').trim();
-  if (INSIDERS_TIMESTAMP_VER_RE.test(raw)) {
-    const floor = normalizeInsidersBuildFloor(minInsidersBuild) || DEFAULT_MIN_INSIDERS_BUILD;
-    return `Antigravity Insiders build >= ${floor} required (current: ${raw})`;
-  }
-  return `Antigravity >= ${minAntigravityVersion} required (current: ${raw || 'unknown'})`;
-}
-
-function getAttachedHostChannels() {
-  const channels = new Set();
-  for (const [, entry] of attachedTargets.entries()) {
-    const ch = entry?.endpoint?.channel;
-    if (ch === 'stable' || ch === 'insiders') channels.add(ch);
-  }
-  return [...channels];
-}
-
-async function resolveHostAppVersionsAsync({ force = false } = {}) {
-  const now = Date.now();
-  if (!force && cachedHostAppVersions.probedAt > 0 && now - cachedHostAppVersions.probedAt < UPDATE_HOST_VERSION_TTL_MS) {
-    return cachedHostAppVersions.versions;
-  }
-  if (cachedHostAppVersions.promise) return cachedHostAppVersions.promise;
-
-  const p = (async () => {
-    const home = os.homedir();
-    const detected = { stable: null, insiders: null };
-    try {
-      if (process.platform === 'darwin') {
-        const channelPlists = {
-          stable: [
-            '/Applications/Antigravity.app/Contents/Info.plist',
-            path.join(home, 'Applications', 'Antigravity.app', 'Contents', 'Info.plist')
-          ],
-          insiders: [
-            '/Applications/Antigravity - Insiders.app/Contents/Info.plist',
-            path.join(home, 'Applications', 'Antigravity - Insiders.app', 'Contents', 'Info.plist')
-          ]
-        };
-        for (const [ch, candidates] of Object.entries(channelPlists)) {
-          for (const plist of candidates) {
-            if (!fs.existsSync(plist)) continue;
-            const xml = fs.readFileSync(plist, 'utf8');
-            const m = xml.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/);
-            if (m && m[1]) {
-              detected[ch] = m[1].trim();
-              break;
-            }
-          }
-        }
-      } else if (process.platform === 'linux') {
-        const channelPkgs = {
-          stable: [
-            '/usr/share/antigravity/resources/app/package.json',
-            '/opt/Antigravity/resources/app/package.json'
-          ],
-          insiders: [
-            '/usr/share/antigravity-insiders/resources/app/package.json',
-            '/opt/Antigravity - Insiders/resources/app/package.json'
-          ]
-        };
-        for (const [ch, candidates] of Object.entries(channelPkgs)) {
-          for (const pkgPath of candidates) {
-            if (!fs.existsSync(pkgPath)) continue;
-            const pkg = readJsonSafe(pkgPath, null);
-            if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
-              detected[ch] = pkg.version.trim();
-              break;
-            }
-          }
-        }
-      } else if (process.platform === 'win32') {
-        const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-        const progFiles = process.env.ProgramFiles || 'C:\\Program Files';
-        const stableExe =
-          [
-            path.join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
-            path.join(progFiles, 'Antigravity', 'Antigravity.exe')
-          ].find((exe) => fs.existsSync(exe)) || '';
-        const insidersExe =
-          [
-            path.join(localAppData, 'Programs', 'Antigravity - Insiders', 'Antigravity - Insiders.exe'),
-            path.join(progFiles, 'Antigravity - Insiders', 'Antigravity - Insiders.exe')
-          ].find((exe) => fs.existsSync(exe)) || '';
-        if (stableExe || insidersExe) {
-          const ps = [
-            `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`,
-            `$ErrorActionPreference = 'SilentlyContinue'`,
-            `$s = ${stableExe ? `(Get-Item -LiteralPath '${stableExe.replace(/'/g, "''")}').VersionInfo.ProductVersion` : '$null'}`,
-            `$i = ${insidersExe ? `(Get-Item -LiteralPath '${insidersExe.replace(/'/g, "''")}').VersionInfo.ProductVersion` : '$null'}`,
-            `@{ stable = $s; insiders = $i } | ConvertTo-Json -Compress`
-          ].join('; ');
-          const r = await execFileAsync(
-            'powershell',
-            ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
-            3000
-          );
-          if (r.ok && r.stdout.trim()) {
-            try {
-              const info = JSON.parse(r.stdout.trim());
-              if (typeof info.stable === 'string' && info.stable.trim()) detected.stable = info.stable.trim();
-              if (typeof info.insiders === 'string' && info.insiders.trim()) detected.insiders = info.insiders.trim();
-            } catch {}
-          }
-        }
-      }
-    } catch {}
-    cachedHostAppVersions = { versions: detected, probedAt: Date.now(), promise: null };
-    return detected;
-  })();
-
-  cachedHostAppVersions.promise = p;
-  return p;
-}
-
-let lastObservedUpdateDiskSig = '';
-
-function computeUpdateDiskSig() {
-  return `${getFileMtimeSig(UPDATE_CACHE_FILE)}|${getFileMtimeSig(UPDATE_LAST_RESULT_FILE)}|${getFileMtimeSig(path.join(CORE_DIR, 'manifest.json'))}|${getFileMtimeSig(UPDATE_LOOPBACK_TEST_FILE)}`;
-}
-
-function readUpdateCacheFromDisk() {
-  const parsed = readJsonSafe(UPDATE_CACHE_FILE, null);
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-    updateCheckState = {
-      loaded: true,
-      checkedAt: typeof parsed.checkedAt === 'string' ? parsed.checkedAt : null,
-      source: typeof parsed.source === 'string' ? parsed.source : null,
-      latestVersion: typeof parsed.latestVersion === 'string' ? parsed.latestVersion.replace(/^v/i, '') : null,
-      minAntigravityVersion:
-        typeof parsed.minAntigravityVersion === 'string' && parsed.minAntigravityVersion.trim()
-          ? parsed.minAntigravityVersion.trim()
-          : null,
-      minInsidersBuild: normalizeInsidersBuildFloor(parsed.minInsidersBuild),
-      minNodeVersion:
-        typeof parsed.minNodeVersion === 'string' && parsed.minNodeVersion.trim() ? parsed.minNodeVersion.trim() : null,
-      hostAppVersion:
-        typeof parsed.hostAppVersion === 'string' && parsed.hostAppVersion.trim() ? parsed.hostAppVersion.trim() : null,
-      dismissedVersion: typeof parsed.dismissedVersion === 'string' ? parsed.dismissedVersion.replace(/^v/i, '') : null,
-      changelog: Array.isArray(parsed.changelog) ? parsed.changelog.filter((s) => typeof s === 'string').slice(0, 6) : [],
-      bundleBytes: Number.isFinite(Number(parsed.bundleBytes)) && Number(parsed.bundleBytes) > 0 ? Number(parsed.bundleBytes) : null,
-      releaseUrl:
-        typeof parsed.releaseUrl === 'string' && isAllowedOfficialReleasePageUrl(parsed.releaseUrl)
-          ? parsed.releaseUrl
-          : UPDATE_OFFICIAL_GH_LATEST_URL
-    };
-  } else {
-    updateCheckState.loaded = true;
-  }
-  const lastRes = readJsonSafe(UPDATE_LAST_RESULT_FILE, null);
-  if (lastRes && typeof lastRes === 'object' && !Array.isArray(lastRes)) {
-    const curInstalled = getInstalledCurrentVersion();
-    const attempted = typeof lastRes.attemptedVersion === 'string' ? lastRes.attemptedVersion.replace(/^v/i, '') : '';
-    if (lastRes.ok === false && typeof lastRes.error === 'string' && lastRes.error.trim() && (!attempted || attempted !== curInstalled)) {
-      lastUpgradeError = lastRes.error.trim().slice(0, 140);
-    } else if (lastRes.ok === true) {
-      lastUpgradeError = '';
-    }
-  }
-  lastObservedUpdateDiskSig = computeUpdateDiskSig();
-  return updateCheckState;
-}
-
-function writeUpdateCacheAtomic(nextObj) {
-  const tmpPath = `${UPDATE_CACHE_FILE}.tmp-${process.pid}-${Date.now()}`;
-  try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
-    atomicWriteTextFileSync(tmpPath, UPDATE_CACHE_FILE, `${JSON.stringify(nextObj, null, 2)}\n`);
-    lastObservedUpdateDiskSig = computeUpdateDiskSig();
-  } catch {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {}
-  }
-}
-
-function syncUpdateDiskStateIfChanged() {
-  if (SAFE_MODE || RUN_ONCE || daemonExiting) return false;
-  if (!updateCheckState.loaded) {
-    readUpdateCacheFromDisk();
-    return false;
-  }
-  if (updateCheckInFlight || updateUpgradeInFlight) return false;
-  const curSig = computeUpdateDiskSig();
-  if (curSig === lastObservedUpdateDiskSig) return false;
-  readUpdateCacheFromDisk();
-  cachedBundleSig = '';
-  if (activeConfig?.enabled && activeConfig?.modules?.updateCheck !== false && attachedTargets.size > 0) {
-    broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-  }
-  return true;
-}
-
-function getInstalledCurrentVersion() {
-  const manifest = readJsonSafe(path.join(CORE_DIR, 'manifest.json'), null);
-  if (manifest && typeof manifest.version === 'string' && manifest.version.trim()) {
-    return manifest.version.trim().replace(/^v/i, '');
-  }
-  const cleaned = String(BASE_VERSION || '').replace(/-(?:en|stable|insiders|disabled)(?:-.*)?$/i, '');
-  const m = cleaned.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/);
-  return m ? m[1] : '6.1.7';
-}
-
-function formatCliPathArg(filePath) {
-  const s = String(filePath || '');
-  if (process.platform === 'win32') {
-    return `"${s.replace(/\\+$/, (m) => m + m).replace(/"/g, '\\"')}"`;
-  }
-  return `"${s.replace(/(["\\$`])/g, '\\$1')}"`;
-}
-
-function getPublicUpdateStatus() {
-  if (!updateCheckState.loaded) {
-    readUpdateCacheFromDisk();
-  }
-  const currentVersion = getInstalledCurrentVersion();
-  const latestVersion = updateCheckState.latestVersion || null;
-  const minAntigravityVersion = updateCheckState.minAntigravityVersion || null;
-  const minInsidersBuild = updateCheckState.minInsidersBuild || null;
-  const minNodeVersion = updateCheckState.minNodeVersion || null;
-  const hostEval = evaluateHostAppCompatibility({
-    channel: activeConfig?.channel || CLI_CHANNEL || 'auto',
-    channelVersions: cachedHostAppVersions.versions,
-    activeChannels: getAttachedHostChannels(),
-    fallbackVersion: updateCheckState.hostAppVersion || null,
-    minAntigravityVersion,
-    minInsidersBuild
-  });
-  const hostAppVersion = hostEval.version;
-  const semverNewer = Boolean(latestVersion && isPatchUpdateNewer(currentVersion, latestVersion));
-  const hostCompatible = hostEval.compatible;
-  const nodeCompatible = isPatchMinVersionSatisfied(process.versions.node, minNodeVersion);
-  const incompatibleHost = Boolean(semverNewer && !hostCompatible);
-  const hostCompatibilityBlocker = incompatibleHost
-    ? {
-        channel:
-          hostEval.channel === 'insiders' || INSIDERS_TIMESTAMP_VER_RE.test(String(hostAppVersion || ''))
-            ? 'insiders'
-            : 'stable',
-        minimum:
-          hostEval.channel === 'insiders' || INSIDERS_TIMESTAMP_VER_RE.test(String(hostAppVersion || ''))
-            ? normalizeInsidersBuildFloor(minInsidersBuild) || DEFAULT_MIN_INSIDERS_BUILD
-            : minAntigravityVersion || '2.34.0',
-        current: hostAppVersion || null
-      }
-    : null;
-  const incompatibleNode = Boolean(semverNewer && !nodeCompatible);
-  const updateAvailable = Boolean(semverNewer && hostCompatible && nodeCompatible);
-  const dismissedVersion = updateCheckState.dismissedVersion || null;
-  const dismissed = Boolean(updateAvailable && dismissedVersion && dismissedVersion === latestVersion);
-  const enabled = Boolean(activeConfig?.modules?.updateCheck !== false);
-  if (
-    !SAFE_MODE &&
-    !RUN_ONCE &&
-    enabled &&
-    minAntigravityVersion &&
-    cachedHostAppVersions.probedAt === 0 &&
-    !cachedHostAppVersions.promise
-  ) {
-    void resolveHostAppVersionsAsync().then((versions) => {
-      const refreshed = evaluateHostAppCompatibility({
-        channel: activeConfig?.channel || CLI_CHANNEL || 'auto',
-        channelVersions: versions,
-        activeChannels: getAttachedHostChannels(),
-        fallbackVersion: updateCheckState.hostAppVersion || null,
-        minAntigravityVersion: updateCheckState.minAntigravityVersion || null,
-        minInsidersBuild: updateCheckState.minInsidersBuild || null
-      });
-      if (refreshed.version && refreshed.version !== updateCheckState.hostAppVersion) {
-        updateCheckState.hostAppVersion = refreshed.version;
-      }
-      if (!daemonExiting && attachedTargets.size > 0) {
-        broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-      }
-    });
-  }
-  return {
-    enabled,
-    currentVersion,
-    latestVersion,
-    updateAvailable,
-    incompatibleHost,
-    hostCompatibilityBlocker,
-    incompatibleNode,
-    hostAppVersion,
-    minAntigravityVersion,
-    minNodeVersion,
-    dismissed,
-    dismissedVersion,
-    checkedAt: updateCheckState.checkedAt,
-    source: updateCheckState.source,
-    changelog: updateCheckState.changelog,
-    bundleBytes: updateCheckState.bundleBytes,
-    releaseUrl: updateCheckState.releaseUrl || UPDATE_OFFICIAL_GH_LATEST_URL,
-    upgradeCommand: `node ${formatCliPathArg(path.join(ROOT_DIR, 'install.mjs'))} upgrade`,
-    checking: updateCheckInFlight,
-    upgrading: updateUpgradeInFlight,
-    upgradeError: lastUpgradeError || null
-  };
-}
-
-function getUpdateStatusPreloadSig() {
-  if (SAFE_MODE || activeConfig?.modules?.updateCheck === false) return 'off';
-  const st = getPublicUpdateStatus();
-  const blocker = st.hostCompatibilityBlocker
-    ? `${st.hostCompatibilityBlocker.channel || ''}:${st.hostCompatibilityBlocker.minimum || ''}:${st.hostCompatibilityBlocker.current || ''}`
-    : '';
-  return `${st.currentVersion || ''}|${st.latestVersion || ''}|${st.updateAvailable ? 1 : 0}|${st.dismissed ? 1 : 0}|${st.incompatibleHost ? 1 : 0}|${blocker}|${st.incompatibleNode ? 1 : 0}|${st.hostAppVersion || ''}|${st.minAntigravityVersion || ''}|${updateCheckState.minInsidersBuild || ''}|${st.minNodeVersion || ''}|${st.checkedAt || ''}|${st.checking ? 1 : 0}|${st.upgrading ? 1 : 0}|${st.upgradeError || ''}`;
-}
-
-function broadcastUpdateStatusToTargets(statusPayload) {
-  if (!activeConfig?.enabled) return;
-  cachedBundleSig = '';
-  rebuildBundleIfNeeded({ fromUiPersist: true });
-  const expr = `window.__ag_on_update_status && window.__ag_on_update_status(${JSON.stringify(statusPayload)})`;
-  const tasks = [];
-  for (const [, entry] of attachedTargets.entries()) {
-    if (!entry?.hostConfirmed || entry.type !== 'page') continue;
-    if (entry.updateNewDocScript) {
-      tasks.push(entry.updateNewDocScript(true).catch(() => {}));
-    }
-    if (entry.send) {
-      tasks.push(entry.send('Runtime.evaluate', { expression: expr, returnByValue: false }).catch(() => {}));
-    }
-  }
-  if (tasks.length > 0) void Promise.allSettled(tasks);
-}
-
-function execFileAsync(bin, cmdArgs, timeoutMs = 8000, signal = null) {
-  return new Promise((resolve) => {
-    const opts = { encoding: 'utf8', windowsHide: true, maxBuffer: 512 * 1024, timeout: timeoutMs };
-    if (signal) opts.signal = signal;
-    execFile(bin, cmdArgs, opts, (err, stdout) => {
-      const aborted = Boolean(
-        signal?.aborted || (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'))
-      );
-      const code = err ? (typeof err.code === 'number' ? err.code : String(err.code || 'ERR')) : 0;
-      if (err) resolve({ ok: false, aborted, code, stdout: String(stdout || '') });
-      else resolve({ ok: true, aborted: false, code: 0, stdout: String(stdout || '') });
-    });
-  });
-}
-
-function hasDaemonProxyEnv() {
-  return Boolean(
-    process.env.HTTPS_PROXY ||
-      process.env.https_proxy ||
-      process.env.HTTP_PROXY ||
-      process.env.http_proxy ||
-      process.env.ALL_PROXY ||
-      process.env.all_proxy
-  );
-}
-
-async function resolveDaemonUpdateProxyAsync() {
-  const hasEnvProxy = hasDaemonProxyEnv();
-  if (hasEnvProxy) {
-    return { proxyUrl: '', hasEnvProxy: true, hasEffectiveProxy: true };
-  }
-  if (process.platform !== 'win32') {
-    return { proxyUrl: '', hasEnvProxy: false, hasEffectiveProxy: false };
-  }
-  try {
-    const r = await execFileAsync(
-      'reg',
-      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
-      2500
-    );
-    if (!r.ok || !r.stdout) {
-      return { proxyUrl: '', hasEnvProxy: false, hasEffectiveProxy: false };
-    }
-    const out = String(r.stdout);
-    const enabledMatch = out.match(/ProxyEnable[ \t]+REG_DWORD[ \t]+0x([0-9a-f]+)/i);
-    if (!enabledMatch || parseInt(enabledMatch[1], 16) !== 1) {
-      return { proxyUrl: '', hasEnvProxy: false, hasEffectiveProxy: false };
-    }
-    const serverMatch = out.match(/ProxyServer[ \t]+REG_SZ[ \t]*([^\r\n]*)/i);
-    if (!serverMatch || !serverMatch[1].trim()) {
-      return { proxyUrl: '', hasEnvProxy: false, hasEffectiveProxy: false };
-    }
-    const parsed = parseProxyServerSpec(serverMatch[1]);
-    const proxyUrl = parsed?.httpsProxy || parsed?.httpProxy || '';
-    return { proxyUrl, hasEnvProxy: false, hasEffectiveProxy: Boolean(proxyUrl) };
-  } catch {
-    return { proxyUrl: '', hasEnvProxy: false, hasEffectiveProxy: false };
-  }
-}
-
-function combineAbortSignals(timeoutMs, externalSignal = null) {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  return externalSignal ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal;
-}
-
-function firstTruthyAsync(promises) {
-  if (!Array.isArray(promises) || promises.length === 0) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    let remaining = promises.length;
-    let settled = false;
-    for (const p of promises) {
-      Promise.resolve(p).then(
-        (val) => {
-          if (settled) return;
-          if (val) {
-            settled = true;
-            resolve(val);
-            return;
-          }
-          remaining -= 1;
-          if (remaining <= 0) {
-            settled = true;
-            resolve(null);
-          }
-        },
-        () => {
-          if (settled) return;
-          remaining -= 1;
-          if (remaining <= 0) {
-            settled = true;
-            resolve(null);
-          }
-        }
-      );
-    }
-  });
-}
-
-async function fetchUpdateTextAsync(urlStr, timeoutMs = 6000, signal = null, proxyInfo = null, allowLoopbackOrigin = null) {
-  if (!isAllowedOfficialUpdateUrl(urlStr, { allowLoopbackOrigin }) || signal?.aborted) return null;
-  const isLoopback = isDaemonLoopbackHttpUrl(urlStr);
-  const resolvedProxy = proxyInfo || (await resolveDaemonUpdateProxyAsync());
-  if (signal?.aborted) return null;
-  const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
-  const curlArgs = ['-fsSL', '--connect-timeout', '4', '--max-time', String(Math.ceil(timeoutMs / 1000)), '--max-filesize', '262144'];
-  if (isLoopback) curlArgs.push('--noproxy', '*');
-  else if (resolvedProxy.proxyUrl) curlArgs.push('--proxy', resolvedProxy.proxyUrl);
-  curlArgs.push(urlStr);
-  const cr = await execFileAsync(curlBin, curlArgs, timeoutMs + 1500, signal);
-  if (cr.ok && cr.stdout.trim()) return cr.stdout;
-  if (cr.aborted || signal?.aborted) return null;
-  // curl 返回 22（远端 HTTP 4xx/5xx）或已配置系统/环境变量代理且非 ENOENT 时，不再回退无代理 fetch 死等超时
-  if (cr.code === 22 || (!isLoopback && resolvedProxy.hasEffectiveProxy && cr.code !== 'ENOENT')) {
-    return null;
-  }
-  try {
-    const res = await fetch(urlStr, { redirect: 'follow', signal: combineAbortSignals(timeoutMs, signal) });
-    if (!res.ok) return null;
-    const text = await res.text();
-    if (Buffer.byteLength(text, 'utf8') > 262144) return null;
-    return text;
-  } catch {
-    return null;
-  }
-}
-
-async function resolveGithubLatestTagAsync(timeoutMs = 6000, signal = null, proxyInfo = null, redirectUrlOverride = null) {
-  if (signal?.aborted) return null;
-  const targetUrl = redirectUrlOverride || UPDATE_OFFICIAL_GH_LATEST_URL;
-  const isLoopback = isDaemonLoopbackHttpUrl(targetUrl);
-  const resolvedProxy = proxyInfo || (await resolveDaemonUpdateProxyAsync());
-  if (signal?.aborted) return null;
-  const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
-  const curlArgs = [
-    '-sSI',
-    '--connect-timeout',
-    '4',
-    '--max-time',
-    String(Math.ceil(timeoutMs / 1000))
-  ];
-  if (isLoopback) curlArgs.push('--noproxy', '*');
-  else if (resolvedProxy.proxyUrl) curlArgs.push('--proxy', resolvedProxy.proxyUrl);
-  curlArgs.push(targetUrl);
-  const cr = await execFileAsync(curlBin, curlArgs, timeoutMs + 1500, signal);
-  if (cr.aborted || signal?.aborted) return null;
-  let headerTarget = cr.ok ? cr.stdout : '';
-  let match = String(headerTarget).match(/\/releases\/tag\/(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/i);
-  if (!match && (isLoopback || !resolvedProxy.hasEffectiveProxy || cr.code === 'ENOENT')) {
-    try {
-      const res = await fetch(targetUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: combineAbortSignals(timeoutMs, signal)
-      });
-      headerTarget = res.headers?.get?.('location') || res.url || '';
-      match = String(headerTarget).match(/\/releases\/tag\/(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/i);
-    } catch {}
-  }
-  if (!match) return null;
-  const cleanVer = match[1].replace(/^v/i, '');
-  return {
-    source: 'github-releases-redirect',
-    latestVersion: cleanVer,
-    releasedAtMs: 0,
-    changelog: [],
-    bundleBytes: null,
-    releaseUrl: `${UPDATE_REPO_URL}/releases/tag/v${cleanVer}`
-  };
-}
-
-function pickBestDaemonUpdateCandidate(candidates) {
-  let best = null;
-  for (const item of candidates) {
-    if (!item || !item.latestVersion) continue;
-    if (!best) {
-      best = item;
-      continue;
-    }
-    const cmp = compareUpdateFullSemver(item.latestVersion, best.latestVersion);
-    if (cmp > 0) {
-      best = item;
-    } else if (cmp === 0 && (item.releasedAtMs || 0) > (best.releasedAtMs || 0)) {
-      best = item;
-    }
-  }
-  return best;
-}
-
-async function checkForPatchUpdateAsync({ force = false } = {}) {
-  if (SAFE_MODE || RUN_ONCE || daemonExiting) return false;
-  if (activeConfig?.modules?.updateCheck === false) return false;
-  if (updateCheckInFlight || updateUpgradeInFlight || readActiveUpgradeLock().active) return false;
-
-  const now = Date.now();
-  if (force) {
-    if (now - lastManualUpdateCheckAt < UPDATE_MANUAL_COOLDOWN_MS) return false;
-    lastManualUpdateCheckAt = now;
-  } else {
-    if (!updateCheckState.loaded) readUpdateCacheFromDisk();
-    if (lastUpdateErrorAt && now - lastUpdateErrorAt < UPDATE_CHECK_ERROR_BACKOFF_MS) return false;
-    const lastCheckedMs = updateCheckState.checkedAt ? Date.parse(updateCheckState.checkedAt) : 0;
-    if (Number.isFinite(lastCheckedMs) && lastCheckedMs > 0 && now - lastCheckedMs < UPDATE_CHECK_INTERVAL_MS) {
-      return false;
-    }
-  }
-
-  updateCheckInFlight = true;
-  if (force) {
-    broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-  }
-  const ac = new AbortController();
-  let graceTimer = null;
-  try {
-    const loopbackCfg = readActiveDaemonLoopbackUpdateConfig();
-    const allowLoopbackOrigin = loopbackCfg?.origin || null;
-    const currentVersion = getInstalledCurrentVersion();
-    const proxyInfo = await resolveDaemonUpdateProxyAsync();
-    const fetchManifestCandidate = async (candidate) => {
-      const targetUrl = withDaemonManifestCacheBust(candidate.url);
-      const txt = await fetchUpdateTextAsync(targetUrl, 6000, ac.signal, proxyInfo, allowLoopbackOrigin);
-      if (!txt) return null;
-      try {
-        const parsed = JSON.parse(txt.replace(/^\uFEFF/, ''));
-        if (
-          parsed &&
-          typeof parsed === 'object' &&
-          (!parsed.name || String(parsed.name).trim() === 'chuanban-antigravity-theme-patch') &&
-          typeof parsed.version === 'string' &&
-          parsed.coreUpdateBundle
-        ) {
-          const cleanVer = parsed.version.trim().replace(/^v/i, '');
-          const releaseUrl =
-            typeof parsed.fullReleaseUrl === 'string' && isAllowedOfficialReleasePageUrl(parsed.fullReleaseUrl)
-              ? parsed.fullReleaseUrl
-              : `${UPDATE_REPO_URL}/releases/tag/v${cleanVer}`;
-          return {
-            source: candidate.id,
-            latestVersion: cleanVer,
-            releasedAtMs: Date.parse(parsed.releasedAt || '') || 0,
-            minAntigravityVersion:
-              typeof parsed.minAntigravityVersion === 'string' && parsed.minAntigravityVersion.trim()
-                ? parsed.minAntigravityVersion.trim()
-                : null,
-            minInsidersBuild: normalizeInsidersBuildFloor(parsed.minInsidersBuild),
-            minNodeVersion:
-              typeof parsed.minNodeVersion === 'string' && parsed.minNodeVersion.trim()
-                ? parsed.minNodeVersion.trim()
-                : null,
-            changelog: Array.isArray(parsed.changelog) ? parsed.changelog.filter((s) => typeof s === 'string').slice(0, 6) : [],
-            bundleBytes: Number.isFinite(Number(parsed.coreUpdateBundle?.bytes)) ? Number(parsed.coreUpdateBundle.bytes) : null,
-            releaseUrl
-          };
-        }
-      } catch {}
-      return null;
-    };
-
-    const r2Url = loopbackCfg ? loopbackCfg.r2Url : UPDATE_OFFICIAL_R2_URL;
-    const ghUrl = loopbackCfg ? loopbackCfg.ghUrl : UPDATE_OFFICIAL_GH_URL;
-    const hostVersionsPromise = resolveHostAppVersionsAsync({ force }).catch(() => null);
-
-    const collected = [];
-    const mirrorPromises = [
-      { id: 'cloudflare-r2', url: r2Url },
-      { id: 'github-release', url: ghUrl }
-    ].map((cand) =>
-      fetchManifestCandidate(cand).then((res) => {
-        if (res) {
-          collected.push(res);
-          if (!graceTimer && isPatchUpdateNewer(currentVersion, res.latestVersion)) {
-            graceTimer = setTimeout(() => ac.abort(), 800);
-            if (typeof graceTimer.unref === 'function') graceTimer.unref();
-          }
-        }
-        return res;
-      })
-    );
-
-    await Promise.allSettled(mirrorPromises);
-    if (graceTimer) {
-      clearTimeout(graceTimer);
-      graceTimer = null;
-    }
-
-    let resolved = pickBestDaemonUpdateCandidate(collected);
-    if (!resolved) {
-      resolved = await resolveGithubLatestTagAsync(
-        6000,
-        null,
-        proxyInfo,
-        loopbackCfg?.ghLatestUrl || null
-      ).catch(() => null);
-    }
-
-    if (!resolved) {
-      lastUpdateErrorAt = Date.now();
-      return false;
-    }
-
-    const hostVersions = await hostVersionsPromise;
-    const checkedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const prevDismissed = updateCheckState.dismissedVersion || null;
-    const minAntigravityVersion = resolved.minAntigravityVersion || null;
-    const minInsidersBuild = normalizeInsidersBuildFloor(resolved.minInsidersBuild);
-    const minNodeVersion = resolved.minNodeVersion || null;
-    const semverNewer = isPatchUpdateNewer(currentVersion, resolved.latestVersion);
-    const hostEval = evaluateHostAppCompatibility({
-      channel: activeConfig?.channel || CLI_CHANNEL || 'auto',
-      channelVersions: hostVersions,
-      activeChannels: getAttachedHostChannels(),
-      minAntigravityVersion,
-      minInsidersBuild
-    });
-    const hostAppVersion = hostEval.version;
-    const hostCompatible = hostEval.compatible;
-    const nodeCompatible = isPatchMinVersionSatisfied(process.versions.node, minNodeVersion);
-    const incompatibleHost = Boolean(semverNewer && !hostCompatible);
-    const incompatibleNode = Boolean(semverNewer && !nodeCompatible);
-    const updateAvailable = Boolean(semverNewer && hostCompatible && nodeCompatible);
-    const nextCache = {
-      checkedAt,
-      source: resolved.source,
-      currentVersion,
-      latestVersion: resolved.latestVersion,
-      updateAvailable,
-      minAntigravityVersion,
-      ...(minInsidersBuild ? { minInsidersBuild } : {}),
-      minNodeVersion,
-      hostAppVersion,
-      incompatibleHost,
-      incompatibleNode,
-      dismissedVersion: force || !updateAvailable ? null : prevDismissed,
-      changelog: resolved.changelog,
-      bundleBytes: resolved.bundleBytes,
-      releaseUrl: resolved.releaseUrl
-    };
-    updateCheckState = { loaded: true, ...nextCache };
-    writeUpdateCacheAtomic(nextCache);
-    lastUpdateErrorAt = 0;
-    return true;
-  } finally {
-    if (graceTimer) clearTimeout(graceTimer);
-    ac.abort();
-    updateCheckInFlight = false;
-    broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-  }
-}
-
-function launchSafeHttpsReleaseUrlInDefaultBrowser(rawUrl) {
-  if (!isAllowedOfficialReleasePageUrl(rawUrl)) return false;
-  const safeUrl = String(rawUrl).trim();
-  if (/[\0\r\n]/.test(safeUrl)) return false;
-  if (process.platform === 'win32') {
-    execFile('rundll32.exe', ['url.dll,FileProtocolHandler', safeUrl], { windowsHide: true }, () => {});
-  } else if (process.platform === 'darwin') {
-    execFile('open', [safeUrl], () => {});
-  } else {
-    execFile('xdg-open', [safeUrl], () => {});
-  }
-  return true;
-}
-
-function parseTrailingTopLevelJsonObject(text) {
-  const lastClose = text.lastIndexOf('}');
-  if (lastClose < 0) return null;
-
-  // 1) 优先从末尾向上匹配顶层行首 `{`（命中 JSON.stringify(..., null, 2) 输出的完整外层对象，不被嵌套子对象干扰）
-  const col0Starts = [];
-  const col0Re = /(?:^|\r?\n)\{/g;
-  let m;
-  while ((m = col0Re.exec(text)) !== null) {
-    const bracePos = m.index + m[0].length - 1;
-    if (bracePos < lastClose) col0Starts.push(bracePos);
-  }
-  for (let i = col0Starts.length - 1; i >= 0; i--) {
-    try {
-      const parsed = JSON.parse(text.slice(col0Starts[i], lastClose + 1));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-    } catch {}
-  }
-
-  // 2) 兼容单行带前缀的嵌套 JSON（如 "[ERR] {\"ok\":false,...}"）：从该行最左侧 `{` 向右尝试找到最外层合法对象
-  const lineStart = text.lastIndexOf('\n', lastClose) + 1;
-  let pos = text.indexOf('{', lineStart);
-  while (pos >= 0 && pos < lastClose) {
-    try {
-      const parsed = JSON.parse(text.slice(pos, lastClose + 1));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-    } catch {}
-    pos = text.indexOf('{', pos + 1);
-  }
-  return null;
-}
-
-function readUpgradeLogTailSummary(logPath) {
-  try {
-    if (!fs.existsSync(logPath)) return '';
-    const st = fs.statSync(logPath);
-    const readSize = Math.min(8192, Math.max(0, Number(st.size) || 0));
-    if (readSize === 0) return '';
-    const fd = fs.openSync(logPath, 'r');
-    let text = '';
-    try {
-      const buf = Buffer.alloc(readSize);
-      fs.readSync(fd, buf, 0, readSize, Math.max(0, st.size - readSize));
-      text = buf.toString('utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
-    const parsed = parseTrailingTopLevelJsonObject(text);
-    if (parsed) {
-      const msg =
-        (typeof parsed.error === 'string' && parsed.error.trim()) ||
-        (typeof parsed.reason === 'string' && parsed.reason.trim()) ||
-        (typeof parsed.stderr === 'string' && parsed.stderr.trim()) ||
-        '';
-      if (msg) return msg.slice(0, 140);
-    }
-    const lines = text
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && !/^[{}[\],]+$/.test(l));
-    const lastLine = lines.length > 0 ? lines[lines.length - 1] : '';
-    return lastLine.slice(0, 140);
-  } catch {
-    return '';
-  }
-}
-
-function triggerInPlaceHotUpgradeAsync() {
-  if (SAFE_MODE || RUN_ONCE || daemonExiting) return false;
-  if (activeConfig?.modules?.updateCheck === false) return false;
-  if (updateUpgradeInFlight) return false;
-
-  const now = Date.now();
-  if (now - lastUpgradeTriggerAt < UPDATE_UPGRADE_COOLDOWN_MS) return false;
-
-  const statusNow = getPublicUpdateStatus();
-  if (statusNow.incompatibleHost && statusNow.minAntigravityVersion) {
-    lastUpgradeError = formatHostIncompatibleError(
-      statusNow.hostAppVersion,
-      statusNow.minAntigravityVersion,
-      updateCheckState.minInsidersBuild
-    );
-    broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-    return false;
-  }
-  if (statusNow.incompatibleNode && statusNow.minNodeVersion) {
-    lastUpgradeError = `Node.js >= ${statusNow.minNodeVersion} required (current: ${process.versions.node})`;
-    broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-    return false;
-  }
-
-  const installScript = path.join(ROOT_DIR, 'install.mjs');
-  if (!fs.existsSync(installScript)) {
-    lastUpgradeError = 'Missing install.mjs';
-    broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-    return false;
-  }
-
-  lastUpgradeTriggerAt = now;
-  updateUpgradeInFlight = true;
-  lastUpgradeError = '';
-  broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-
-  let logFd = null;
-  try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
-    logFd = fs.openSync(UPDATE_UPGRADE_LOG_FILE, 'w');
-  } catch {
-    logFd = null;
-  }
-
-  let child = null;
-  try {
-    child = spawn(process.execPath, [installScript, 'upgrade', '--target-dir', ROOT_DIR], {
-      cwd: ROOT_DIR,
-      detached: true,
-      windowsHide: true,
-      stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore'
-    });
-    if (logFd !== null) {
-      try {
-        fs.closeSync(logFd);
-      } catch {}
-      logFd = null;
-    }
-    child.unref();
-  } catch (err) {
-    if (logFd !== null) {
-      try {
-        fs.closeSync(logFd);
-      } catch {}
-    }
-    updateUpgradeInFlight = false;
-    lastUpgradeError = String(err?.message || err || 'Failed to spawn upgrader').slice(0, 140);
-    broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-    return false;
-  }
-
-  if (updateUpgradeWatchdog) {
-    try {
-      clearTimeout(updateUpgradeWatchdog);
-    } catch {}
-    updateUpgradeWatchdog = null;
-  }
-
-  let settled = false;
-  let timedOut = false;
-  let forceKillFallbackTimer = null;
-  const clearUpgradeTimers = () => {
-    if (updateUpgradeWatchdog) {
-      try {
-        clearTimeout(updateUpgradeWatchdog);
-      } catch {}
-      updateUpgradeWatchdog = null;
-    }
-    if (forceKillFallbackTimer) {
-      try {
-        clearTimeout(forceKillFallbackTimer);
-      } catch {}
-      forceKillFallbackTimer = null;
-    }
-  };
-  const finishUpgrade = (code, errMsg = '') => {
-    if (settled) return;
-    settled = true;
-    clearUpgradeTimers();
-    updateUpgradeInFlight = false;
-    if (code === 0 && !errMsg) {
-      lastUpgradeError = '';
-      readUpdateCacheFromDisk();
-    } else {
-      // 升级失败已完整收敛后仅保留 1.5s 防连击消抖，避免用户排障重试点击按钮无响应
-      lastUpgradeTriggerAt = Math.min(lastUpgradeTriggerAt, Date.now() - UPDATE_UPGRADE_COOLDOWN_MS + 1500);
-      const detail = errMsg || readUpgradeLogTailSummary(UPDATE_UPGRADE_LOG_FILE) || `Exit code ${code}`;
-      lastUpgradeError = String(detail).slice(0, 140);
-    }
-    if (!daemonExiting) {
-      broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-    }
-  };
-
-  const scheduleUpgradeWatchdog = (delayMs) => {
-    updateUpgradeWatchdog = setTimeout(() => {
-      updateUpgradeWatchdog = null;
-      if (settled || !updateUpgradeInFlight) return;
-      const lk = readActiveUpgradeLock();
-      // 若子进程已进入 commit / service_handoff 本地替换提交阶段，严禁中途 SIGKILL 造成半替换残损，给予 60s 提交/回滚收敛宽限
-      if (lk.active && (lk.phase === 'commit' || lk.phase === 'service_handoff')) {
-        scheduleUpgradeWatchdog(60000);
-        return;
-      }
-      timedOut = true;
-      // 仅在下载阶段卡死时显式终止升级子进程树，避免释放状态后与下一次重试并发改写 core/
-      try {
-        if (process.platform === 'win32' && child.pid) {
-          execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
-        } else if (child.pid) {
-          try {
-            process.kill(-child.pid, 'SIGTERM');
-          } catch {
-            try {
-              child.kill('SIGTERM');
-            } catch {}
-          }
-        }
-      } catch {}
-      forceKillFallbackTimer = setTimeout(() => {
-        forceKillFallbackTimer = null;
-        if (settled) return;
-        if (process.platform !== 'win32' && child.pid) {
-          try {
-            process.kill(-child.pid, 'SIGKILL');
-          } catch {
-            try {
-              child.kill('SIGKILL');
-            } catch {}
-          }
-        }
-        finishUpgrade(1, 'Timed out waiting for hot upgrade');
-      }, 4000);
-      if (typeof forceKillFallbackTimer.unref === 'function') {
-        forceKillFallbackTimer.unref();
-      }
-    }, delayMs);
-    if (typeof updateUpgradeWatchdog.unref === 'function') {
-      updateUpgradeWatchdog.unref();
-    }
-  };
-  scheduleUpgradeWatchdog(UPDATE_UPGRADE_TIMEOUT_MS);
-
-  child.once('error', (err) => {
-    finishUpgrade(1, err?.message || String(err));
-  });
-  child.once('close', (code) => {
-    finishUpgrade(timedOut ? 1 : typeof code === 'number' ? code : 1, timedOut ? 'Timed out waiting for hot upgrade' : '');
-  });
-  return true;
-}
 let metricsConfigEpoch = 0;
 const metricsCache = new Map(); // dbPath -> { sig, payload }
-// Must be declared before the top-level rebuildBundleIfNeeded() call: it clears this cache
-// when user/config.json contextLimit differs from the default, which would otherwise hit the TDZ.
 const lastBestEffortPayloadCache = new Map(); // dbPath -> payload
 const incrementalMetricsMap = new Map(); // dbPath -> { rowCount, maxIdx, userStepsCount, lastUserStepIdx, items, validItems, totalIn, totalCache, totalOut, totalThink, totalResp }
-// Legacy modal Token Analytics caches removed in v6.2.0 (migrated to zero-CDP native Sidecar)
 const MAX_METRICS_CACHE_SIZE = 30;
 
 function setMetricsCache(dbPath, entry) {
@@ -1759,1997 +517,36 @@ function setIncrementalMetrics(dbPath, state) {
 let activeConfig = {
   enabled: true,
   channel: 'auto',
-  preset: 'morandi',
-  darkPreset: 'onyx',
-  installedLocale: 'zh-CN',
   metricsMode: 'compact',
+  metricsLocale: 'zh-CN',
   contextLimit: 256000,
   contextLimitOverride: 0,
   modules: {
-    i18n: true,
     metrics: true,
-    tokenAnalytics: true,
-    composerWaxSeal: true,
-    perfShield: true,
-    perfShieldContain: false,
-    contextMenu: true,
-    updateCheck: true,
-    deadlockHealer: true,
-    coldBootHealer: true,
-    zoomShortcuts: true,
     cdpAutoRelaunch: true,
+    cdpEventDiscovery: true,
     customCss: true,
     customJs: true
   },
-  themeVars: {},
-  darkThemeVars: {},
   allowedOrigins: [
     'http://127.0.0.1',
     'https://127.0.0.1',
     'http://localhost',
     'https://localhost',
-    'vscode-file://',
-    'plugin://swarm--'
+    'vscode-file://'
   ],
   endpoints: []
 };
 
-function normalizeOverrideDict(rawObj) {
-  if (!rawObj || typeof rawObj !== 'object') return {};
-  const source = rawObj.exact && typeof rawObj.exact === 'object' ? rawObj.exact : rawObj;
-  const clean = {};
-  for (const [k, v] of Object.entries(source)) {
-    if (k.startsWith('_')) continue;
-    if (typeof v === 'string') {
-      clean[k] = v;
-    }
-  }
-  return clean;
-}
-
-const HOST_CONFIG_PATH = path.join(os.homedir(), '.gemini', 'config', 'config.json');
-let cachedHostCfgFileSig = '';
-let cachedHostThemeMode = null;
-
-function isValidDarkPresetName(val) {
-  return val === 'claude-warm' || val === 'onyx' || val === 'forest-night';
-}
-
-function normalizeDarkPresetValue(rawVal) {
-  const s = String(rawVal || '').trim().toLowerCase();
-  if (s === 'claude-warm' || s === 'warm-paper-night' || s === 'claude-night' || s === '暖炭') {
-    return 'claude-warm';
-  }
-  if (s === 'forest-night' || s === 'qoder-dark' || s === 'forest-dark' || s === '幽林深色') {
-    return 'forest-night';
-  }
-  return 'onyx';
-}
-
-function normalizeLightPresetValue(rawVal) {
-  const s = String(rawVal || '').trim().toLowerCase();
-  if (s === 'native' || s === 'stock' || s === 'original' || s === '原版配色') return 'native';
-  if (s === 'absolutely' || s === 'claude-orange' || s === 'absolutely!' || s === 'absolutely！') {
-    return 'absolutely';
-  }
-  if (
-    s === 'meadow' ||
-    s === 'qoder' ||
-    s === 'qoder-light' ||
-    s === 'grass-green' ||
-    s === '草墨石砚' ||
-    s === '清野草绿'
-  ) {
-    return 'meadow';
-  }
-  if (s === 'claude-desktop-purewhite' || s === 'claude-desktop-official' || s === 'claudedesktop 净白') {
-    return 'claude-desktop-purewhite';
-  }
-  if (s === 'vintage-deep' || s === 'absoulutely-chuanban' || s === '复古深色') {
-    return 'vintage-deep';
-  }
-  return 'morandi';
-}
-
-function broadcastPresetToTargets(kind, normalizedVal, excludeTargetId = null) {
-  if (!activeConfig.enabled) return;
-  const fnName = kind === 'dark' ? '__ag_set_host_dark_preset' : '__ag_set_host_light_preset';
-  const expr = `window.${fnName} && window.${fnName}(${JSON.stringify(normalizedVal)})`;
-  const tasks = [];
-  for (const [id, entry] of attachedTargets.entries()) {
-    if (!entry?.hostConfirmed) continue;
-    if (excludeTargetId && id === excludeTargetId) {
-      if (entry.updateNewDocScript) tasks.push(entry.updateNewDocScript().catch(() => {}));
-      continue;
-    }
-    if (entry.send) {
-      tasks.push(entry.send('Runtime.evaluate', { expression: expr, returnByValue: false }).catch(() => {}));
-    }
-    if (entry.updateNewDocScript) {
-      tasks.push(entry.updateNewDocScript().catch(() => {}));
-    }
-  }
-  if (tasks.length > 0) {
-    void Promise.allSettled(tasks);
-  }
-}
-
-let cfgWriteSeq = 0;
-
-function atomicWriteTextFileSync(tmpPath, targetPath, content) {
-  fs.writeFileSync(tmpPath, content, 'utf8');
-  const maxAttempts = process.platform === 'win32' ? 5 : 1;
-  let lastErr = null;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      fs.renameSync(tmpPath, targetPath);
-      return;
-    } catch (err) {
-      lastErr = err;
-      const code = err && err.code;
-      const retryable = process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES');
-      if (!retryable) throw err;
-      if (attempt < maxAttempts - 1) {
-        sleepSync(15 * (attempt + 1));
-      }
-    }
-  }
-  // Windows Defender / 索引器持续持锁时回退直接覆写并清理临时文件，避免配置修改静默丢失
-  try {
-    fs.writeFileSync(targetPath, content, 'utf8');
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {}
-    return;
-  } catch (fallbackErr) {
-    throw lastErr || fallbackErr;
-  }
-}
-
-function persistDarkPresetToUserConfig(rawDarkPreset) {
-  if (SAFE_MODE) return false;
-  const nextDarkPreset = normalizeDarkPresetValue(rawDarkPreset);
-  const cfgPath = path.join(USER_DIR, 'config.json');
-  const tmpPath = `${cfgPath}.tmp-${process.pid}-dp-${++cfgWriteSeq}`;
-  try {
-    fs.mkdirSync(USER_DIR, { recursive: true });
-    let currentObj = {};
-    if (fs.existsSync(cfgPath)) {
-      let parsed = null;
-      try {
-        const rawText = fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, '');
-        parsed = JSON.parse(rawText);
-      } catch (parseErr) {
-        logDaemonEvent(`persistDarkPreset skipped: user/config.json unreadable (${parseErr?.message || parseErr})`);
-        return false;
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        logDaemonEvent('persistDarkPreset skipped: user/config.json root is not a plain object');
-        return false;
-      }
-      currentObj = parsed;
-    }
-    const prevNorm = normalizeDarkPresetValue(currentObj.darkPreset);
-    if (prevNorm === nextDarkPreset && currentObj.darkPreset === nextDarkPreset) {
-      return false;
-    }
-    const updatedObj = {};
-    let inserted = false;
-    for (const [k, v] of Object.entries(currentObj)) {
-      if (k === 'darkPreset') {
-        updatedObj.darkPreset = nextDarkPreset;
-        inserted = true;
-      } else {
-        updatedObj[k] = v;
-        if (k === 'preset' && !('darkPreset' in currentObj)) {
-          updatedObj.darkPreset = nextDarkPreset;
-          inserted = true;
-        }
-      }
-    }
-    if (!inserted) {
-      updatedObj.darkPreset = nextDarkPreset;
-    }
-    atomicWriteTextFileSync(tmpPath, cfgPath, `${JSON.stringify(updatedObj, null, 2)}\n`);
-    if (rebuildBundleIfNeeded({ fromUiPersist: true })) {
-      const tasks = [];
-      for (const [, entry] of attachedTargets.entries()) {
-        if (entry?.hostConfirmed && entry.updateNewDocScript) {
-          tasks.push(entry.updateNewDocScript().catch(() => {}));
-        }
-      }
-      if (tasks.length > 0) void Promise.allSettled(tasks);
-    }
-    return true;
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {}
-    logDaemonEvent(`persistDarkPreset error: ${err?.message || err}`);
-    return false;
-  }
-}
-
-function persistLightPresetToUserConfig(rawLightPreset) {
-  if (SAFE_MODE) return false;
-  const nextPreset = normalizeLightPresetValue(rawLightPreset);
-  const cfgPath = path.join(USER_DIR, 'config.json');
-  const tmpPath = `${cfgPath}.tmp-${process.pid}-lp-${++cfgWriteSeq}`;
-  try {
-    fs.mkdirSync(USER_DIR, { recursive: true });
-    let currentObj = {};
-    if (fs.existsSync(cfgPath)) {
-      let parsed = null;
-      try {
-        const rawText = fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, '');
-        parsed = JSON.parse(rawText);
-      } catch (parseErr) {
-        logDaemonEvent(`persistLightPreset skipped: user/config.json unreadable (${parseErr?.message || parseErr})`);
-        return false;
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return false;
-      }
-      currentObj = parsed;
-    }
-    if (currentObj.preset === nextPreset) {
-      return false;
-    }
-    const updatedObj = {};
-    let inserted = false;
-    for (const [k, v] of Object.entries(currentObj)) {
-      if (k === 'preset') {
-        updatedObj.preset = nextPreset;
-        inserted = true;
-      } else {
-        updatedObj[k] = v;
-      }
-    }
-    if (!inserted) {
-      updatedObj.preset = nextPreset;
-    }
-    atomicWriteTextFileSync(tmpPath, cfgPath, `${JSON.stringify(updatedObj, null, 2)}\n`);
-    if (rebuildBundleIfNeeded({ fromUiPersist: true })) {
-      const tasks = [];
-      for (const [, entry] of attachedTargets.entries()) {
-        if (entry?.hostConfirmed && entry.updateNewDocScript) {
-          tasks.push(entry.updateNewDocScript().catch(() => {}));
-        }
-      }
-      if (tasks.length > 0) void Promise.allSettled(tasks);
-    }
-    return true;
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {}
-    logDaemonEvent(`persistLightPreset error: ${err?.message || err}`);
-    return false;
-  }
-}
-
-function normalizeUiLangValue(rawVal) {
-  const s = String(rawVal || '').trim().toLowerCase();
-  if (s === 'en' || s === 'en-us' || s === 'english' || s === 'off' || s === 'false' || s === '0') {
-    return 'en';
-  }
-  return 'target';
-}
-
-function broadcastUiLangToTargets(rawUiLang, excludeTargetId = null) {
-  if (!activeConfig.enabled) return;
-  const normLang = normalizeUiLangValue(rawUiLang);
-  const wantI18n = normLang !== 'en';
-  if (activeConfig.modules && typeof activeConfig.modules === 'object') {
-    activeConfig.modules.i18n = wantI18n;
-    metricsConfigEpoch += 1;
-  }
-  const expr = `window.__ag_set_host_ui_lang && window.__ag_set_host_ui_lang(${JSON.stringify(normLang)})`;
-  const tasks = [];
-  for (const [id, entry] of attachedTargets.entries()) {
-    if (!entry?.hostConfirmed) continue;
-    if (entry.updateNewDocScript) {
-      tasks.push(entry.updateNewDocScript().catch(() => {}));
-    }
-    if (!excludeTargetId || id !== excludeTargetId) {
-      if (entry.send) {
-        tasks.push(entry.send('Runtime.evaluate', { expression: expr, returnByValue: false }).catch(() => {}));
-      }
-    }
-    if (entry.type !== 'iframe') {
-      if (wantI18n && entry.ensurePreloadContextMenuHook) {
-        tasks.push(entry.ensurePreloadContextMenuHook().catch(() => {}));
-      } else if (!wantI18n && entry.removePreloadContextMenuHook) {
-        tasks.push(entry.removePreloadContextMenuHook().catch(() => {}));
-      }
-      if (entry.syncMetricsForSession) {
-        tasks.push(entry.syncMetricsForSession(true).catch(() => {}));
-      }
-    }
-  }
-  if (tasks.length > 0) {
-    void Promise.allSettled(tasks);
-  }
-}
-
-function persistUiLangToUserConfig(rawUiLang, skipNewDocSync = false) {
-  if (SAFE_MODE) return false;
-  const normLang = normalizeUiLangValue(rawUiLang);
-  const wantI18n = normLang !== 'en';
-  const cfgPath = path.join(USER_DIR, 'config.json');
-  const tmpPath = `${cfgPath}.tmp-${process.pid}-ul-${++cfgWriteSeq}`;
-  try {
-    fs.mkdirSync(USER_DIR, { recursive: true });
-    let currentObj = {};
-    if (fs.existsSync(cfgPath)) {
-      let parsed = null;
-      try {
-        const rawText = fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, '');
-        parsed = JSON.parse(rawText);
-      } catch (parseErr) {
-        logDaemonEvent(`persistUiLang skipped: user/config.json unreadable (${parseErr?.message || parseErr})`);
-        return false;
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return false;
-      }
-      currentObj = parsed;
-    }
-    const curModules =
-      currentObj.modules && typeof currentObj.modules === 'object' && !Array.isArray(currentObj.modules)
-        ? currentObj.modules
-        : {};
-    if (curModules.i18n === wantI18n && 'i18n' in curModules) {
-      return true;
-    }
-    const nextModules = Object.assign({ i18n: wantI18n }, curModules, { i18n: wantI18n });
-    const updatedObj = {};
-    let inserted = false;
-    for (const [k, v] of Object.entries(currentObj)) {
-      if (k === 'modules') {
-        updatedObj.modules = nextModules;
-        inserted = true;
-      } else {
-        updatedObj[k] = v;
-      }
-    }
-    if (!inserted) {
-      updatedObj.modules = nextModules;
-    }
-    atomicWriteTextFileSync(tmpPath, cfgPath, `${JSON.stringify(updatedObj, null, 2)}\n`);
-    if (rebuildBundleIfNeeded({ fromUiPersist: true }) && !skipNewDocSync) {
-      const tasks = [];
-      for (const [, entry] of attachedTargets.entries()) {
-        if (entry?.hostConfirmed && entry.updateNewDocScript) {
-          tasks.push(entry.updateNewDocScript().catch(() => {}));
-        }
-      }
-      if (tasks.length > 0) void Promise.allSettled(tasks);
-    }
-    return true;
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {}
-    logDaemonEvent(`persistUiLang error: ${err?.message || err}`);
-    return false;
-  }
-}
-
-const BROWSER_PREVIEW_EXT_WHITELIST_RE = /^\.(html?|pdf|svg)$/i;
-const EXTERNAL_EDITOR_PROBE_TTL_MS = 300000;
-const EXTERNAL_EDITORS_CACHE_FILE = path.join(CACHE_DIR, 'external-editors.json');
-let lastOpenExternalActionAt = 0;
-let externalEditorsRefreshPromise = null;
-let cachedExternalEditors = {
-  probedAt: 0,
-  platform: '',
-  sig: '',
-  publicList: [],
-  byId: new Map()
-};
-
-const EXTERNAL_EDITOR_SPECS = [
-  {
-    id: 'vscode',
-    label: 'VS Code',
-    scheme: 'vscode',
-    family: 'vscode',
-    winExeNames: ['Code.exe'],
-    winRelPaths: ['Microsoft VS Code\\Code.exe'],
-    winRegCheck: true,
-    macApps: ['/Applications/Visual Studio Code.app', '~/Applications/Visual Studio Code.app'],
-    macCliRel: 'Contents/Resources/app/bin/code',
-    linuxBins: ['code']
-  },
-  {
-    id: 'vscode-insiders',
-    label: 'VS Code Insiders',
-    scheme: 'vscode-insiders',
-    family: 'vscode',
-    winExeNames: ['Code - Insiders.exe'],
-    winRelPaths: ['Microsoft VS Code Insiders\\Code - Insiders.exe'],
-    winRegCheck: true,
-    macApps: ['/Applications/Visual Studio Code - Insiders.app', '~/Applications/Visual Studio Code - Insiders.app'],
-    macCliRel: 'Contents/Resources/app/bin/code-insiders',
-    linuxBins: ['code-insiders']
-  },
-  {
-    id: 'cursor',
-    label: 'Cursor',
-    scheme: 'cursor',
-    family: 'vscode',
-    winExeNames: ['Cursor.exe'],
-    winRelPaths: ['cursor\\Cursor.exe', 'Cursor\\Cursor.exe'],
-    winRegCheck: true,
-    macApps: ['/Applications/Cursor.app', '~/Applications/Cursor.app'],
-    macCliRel: 'Contents/Resources/app/bin/cursor',
-    linuxBins: ['cursor']
-  },
-  {
-    id: 'windsurf',
-    label: 'Windsurf',
-    scheme: 'windsurf',
-    family: 'vscode',
-    winExeNames: ['Windsurf.exe'],
-    winRelPaths: ['Windsurf\\Windsurf.exe'],
-    winRegCheck: true,
-    macApps: ['/Applications/Windsurf.app', '~/Applications/Windsurf.app'],
-    macCliRel: 'Contents/Resources/app/bin/windsurf',
-    linuxBins: ['windsurf']
-  },
-  {
-    id: 'zed',
-    label: 'Zed',
-    scheme: 'zed',
-    family: 'zed',
-    winExeNames: ['Zed.exe', 'zed.exe'],
-    winRelPaths: ['Zed\\Zed.exe', 'Zed\\bin\\zed.exe'],
-    winRegCheck: true,
-    macApps: ['/Applications/Zed.app', '~/Applications/Zed.app'],
-    macCliRel: 'Contents/MacOS/cli',
-    linuxBins: ['zed', 'zeditor']
-  },
-  {
-    id: 'idea',
-    label: 'IntelliJ IDEA',
-    scheme: 'jetbrains',
-    family: 'jetbrains',
-    winExeNames: ['idea64.exe', 'idea.exe'],
-    winCmdNames: ['idea.cmd', 'idea64.cmd'],
-    winRelPaths: [],
-    macApps: [
-      '/Applications/IntelliJ IDEA.app',
-      '/Applications/IntelliJ IDEA CE.app',
-      '~/Applications/IntelliJ IDEA.app',
-      '~/Applications/IntelliJ IDEA CE.app'
-    ],
-    macCliRel: 'Contents/MacOS/idea',
-    linuxBins: ['idea', 'idea.sh', 'intellij-idea-ultimate', 'intellij-idea-community']
-  },
-  {
-    id: 'pycharm',
-    label: 'PyCharm',
-    scheme: 'jetbrains',
-    family: 'jetbrains',
-    winExeNames: ['pycharm64.exe', 'pycharm.exe'],
-    winCmdNames: ['pycharm.cmd', 'pycharm64.cmd'],
-    winRelPaths: [],
-    macApps: [
-      '/Applications/PyCharm.app',
-      '/Applications/PyCharm CE.app',
-      '~/Applications/PyCharm.app',
-      '~/Applications/PyCharm CE.app'
-    ],
-    macCliRel: 'Contents/MacOS/pycharm',
-    linuxBins: ['pycharm', 'pycharm.sh', 'pycharm-professional', 'pycharm-community']
-  },
-  {
-    id: 'webstorm',
-    label: 'WebStorm',
-    scheme: 'jetbrains',
-    family: 'jetbrains',
-    winExeNames: ['webstorm64.exe', 'webstorm.exe'],
-    winCmdNames: ['webstorm.cmd', 'webstorm64.cmd'],
-    winRelPaths: [],
-    macApps: ['/Applications/WebStorm.app', '~/Applications/WebStorm.app'],
-    macCliRel: 'Contents/MacOS/webstorm',
-    linuxBins: ['webstorm', 'webstorm.sh']
-  },
-  {
-    id: 'goland',
-    label: 'GoLand',
-    scheme: 'jetbrains',
-    family: 'jetbrains',
-    winExeNames: ['goland64.exe', 'goland.exe'],
-    winCmdNames: ['goland.cmd', 'goland64.cmd'],
-    winRelPaths: [],
-    macApps: ['/Applications/GoLand.app', '~/Applications/GoLand.app'],
-    macCliRel: 'Contents/MacOS/goland',
-    linuxBins: ['goland', 'goland.sh']
-  },
-  {
-    id: 'clion',
-    label: 'CLion',
-    scheme: 'jetbrains',
-    family: 'jetbrains',
-    winExeNames: ['clion64.exe', 'clion.exe'],
-    winCmdNames: ['clion.cmd', 'clion64.cmd'],
-    winRelPaths: [],
-    macApps: ['/Applications/CLion.app', '~/Applications/CLion.app'],
-    macCliRel: 'Contents/MacOS/clion',
-    linuxBins: ['clion', 'clion.sh']
-  },
-  {
-    id: 'rustrover',
-    label: 'RustRover',
-    scheme: 'jetbrains',
-    family: 'jetbrains',
-    winExeNames: ['rustrover64.exe', 'rustrover.exe'],
-    winCmdNames: ['rustrover.cmd', 'rustrover64.cmd'],
-    winRelPaths: [],
-    macApps: ['/Applications/RustRover.app', '~/Applications/RustRover.app'],
-    macCliRel: 'Contents/MacOS/rustrover',
-    linuxBins: ['rustrover', 'rustrover.sh']
-  },
-  {
-    id: 'sublimetext',
-    label: 'Sublime Text',
-    scheme: '',
-    family: 'sublime',
-    winExeNames: ['subl.exe', 'sublime_text.exe'],
-    winRelPaths: [
-      'Sublime Text\\subl.exe',
-      'Sublime Text\\sublime_text.exe',
-      'Sublime Text 3\\sublime_text.exe'
-    ],
-    winRegCheck: false,
-    macApps: ['/Applications/Sublime Text.app', '~/Applications/Sublime Text.app'],
-    macCliRel: 'Contents/SharedSupport/bin/subl',
-    linuxBins: ['subl', 'sublime_text']
-  }
-];
-const EXTERNAL_EDITOR_SPEC_MAP = new Map(EXTERNAL_EDITOR_SPECS.map((s) => [s.id, s]));
-
-function isExistingRegularFile(filePath) {
-  try {
-    return Boolean(filePath && fs.statSync(filePath, { throwIfNoEntry: false })?.isFile());
-  } catch {
-    return false;
-  }
-}
-
-function isValidEditorEntryOnDisk(spec, execPath, isMacApp = false) {
-  if (!spec || typeof execPath !== 'string' || !execPath || /[\0\r\n]/.test(execPath) || !path.isAbsolute(execPath)) {
-    return false;
-  }
-  if (process.platform === 'win32') {
-    return /\.exe$/i.test(execPath) && isExistingRegularFile(execPath);
-  }
-  if (process.platform === 'darwin' && isMacApp) {
-    try {
-      return fs.existsSync(execPath);
-    } catch {
-      return false;
-    }
-  }
-  return isExistingRegularFile(execPath);
-}
-
-function extractExeFromWinCmdWrapper(cmdPath, allowedExeNames = []) {
-  try {
-    if (!isExistingRegularFile(cmdPath)) return '';
-    const raw = fs.readFileSync(cmdPath, 'utf8');
-    const matches = raw.match(/"([^"\r\n]+\.exe)"/gi) || [];
-    for (const m of matches) {
-      const exe = m.slice(1, -1).trim();
-      if (!exe) continue;
-      if (allowedExeNames.length > 0) {
-        const base = path.win32.basename(exe).toLowerCase();
-        if (!allowedExeNames.some((n) => n.toLowerCase() === base)) continue;
-      }
-      if (isExistingRegularFile(exe)) return exe;
-    }
-  } catch {}
-  return '';
-}
-
-function parseWin32ProtocolCommandStdout(stdout) {
-  const m = String(stdout || '').match(/REG_SZ\s+(?:"([^"\r\n]+\.exe)"|([^\r\n"]*?\.exe))(?:\s|$)/i);
-  const candidate = m && (m[1] || m[2]) ? (m[1] || m[2]).trim() : '';
-  return candidate && isExistingRegularFile(candidate) ? candidate : '';
-}
-
-function probeWin32ProtocolExeSync(scheme) {
-  if (process.platform !== 'win32' || !/^[a-z][a-z0-9+.-]*$/i.test(scheme)) return '';
-  try {
-    // HKCR 已由系统自动合并 HKCU\Software\Classes 与 HKLM\Software\Classes，单次查询即可替代双重 hive 子进程
-    const r = spawnSync('reg', ['query', `HKCR\\${scheme}\\shell\\open\\command`, '/ve'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 900
-    });
-    if (r.status === 0 && r.stdout) {
-      return parseWin32ProtocolCommandStdout(r.stdout);
-    }
-  } catch {}
-  return '';
-}
-
-function probeWin32ProtocolExeAsync(scheme) {
-  if (process.platform !== 'win32' || !/^[a-z][a-z0-9+.-]*$/i.test(scheme)) return Promise.resolve('');
-  return new Promise((resolve) => {
-    try {
-      execFile(
-        'reg',
-        ['query', `HKCR\\${scheme}\\shell\\open\\command`, '/ve'],
-        { encoding: 'utf8', windowsHide: true, timeout: 900 },
-        (err, stdout) => {
-          resolve(!err && stdout ? parseWin32ProtocolCommandStdout(stdout) : '');
-        }
-      );
-    } catch {
-      resolve('');
-    }
-  });
-}
-
-function applyExternalEditorsEntries(entries, probedAt = Date.now()) {
-  const byId = new Map();
-  const publicList = [];
-  const rawById = new Map();
-  for (const item of Array.isArray(entries) ? entries : []) {
-    if (item && item.id) rawById.set(item.id, item);
-  }
-  for (const spec of EXTERNAL_EDITOR_SPECS) {
-    const item = rawById.get(spec.id);
-    if (!item || !item.execPath) continue;
-    const entry = {
-      id: spec.id,
-      label: spec.label,
-      scheme: spec.scheme,
-      family: spec.family,
-      execPath: item.execPath,
-      isMacApp: Boolean(item.isMacApp)
-    };
-    byId.set(spec.id, entry);
-    publicList.push({ id: spec.id, label: spec.label, scheme: spec.scheme });
-  }
-  cachedExternalEditors = {
-    probedAt,
-    platform: process.platform,
-    sig: publicList.map((e) => e.id).join(','),
-    publicList,
-    byId
-  };
-  return cachedExternalEditors;
-}
-
-function loadExternalEditorsDiskCache(now = Date.now()) {
-  const parsed = readJsonSafe(EXTERNAL_EDITORS_CACHE_FILE, null);
-  if (
-    !parsed ||
-    parsed.version !== 1 ||
-    parsed.platform !== process.platform ||
-    !Number.isFinite(parsed.probedAt) ||
-    now - parsed.probedAt < 0 ||
-    now - parsed.probedAt >= EXTERNAL_EDITOR_PROBE_TTL_MS ||
-    !Array.isArray(parsed.entries)
-  ) {
-    return null;
-  }
-  const rawMap = new Map();
-  for (const item of parsed.entries) {
-    if (item && typeof item.id === 'string') rawMap.set(item.id, item);
-  }
-  const validEntries = [];
-  for (const spec of EXTERNAL_EDITOR_SPECS) {
-    const item = rawMap.get(spec.id);
-    if (!item) continue;
-    const isMacApp = Boolean(item.isMacApp);
-    if (!isValidEditorEntryOnDisk(spec, item.execPath, isMacApp)) continue;
-    validEntries.push({
-      id: spec.id,
-      label: spec.label,
-      scheme: spec.scheme,
-      family: spec.family,
-      execPath: item.execPath,
-      isMacApp
-    });
-  }
-  return applyExternalEditorsEntries(validEntries, parsed.probedAt);
-}
-
-function saveExternalEditorsDiskCache(state) {
-  if (!state || !state.platform) return;
-  const tmpPath = `${EXTERNAL_EDITORS_CACHE_FILE}.tmp-${process.pid}`;
-  try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
-    const payload = {
-      version: 1,
-      platform: state.platform,
-      probedAt: state.probedAt,
-      entries: Array.from(state.byId.values()).map((e) => ({
-        id: e.id,
-        execPath: e.execPath,
-        isMacApp: Boolean(e.isMacApp)
-      }))
-    };
-    atomicWriteTextFileSync(tmpPath, EXTERNAL_EDITORS_CACHE_FILE, `${JSON.stringify(payload, null, 2)}\n`);
-  } catch {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {}
-  }
-}
-
-function pruneMissingCachedExternalEditors() {
-  if (cachedExternalEditors.platform !== process.platform || cachedExternalEditors.probedAt <= 0) {
-    return cachedExternalEditors;
-  }
-  let changed = false;
-  const kept = [];
-  for (const [id, entry] of cachedExternalEditors.byId.entries()) {
-    const spec = EXTERNAL_EDITOR_SPEC_MAP.get(id);
-    if (isValidEditorEntryOnDisk(spec, entry.execPath, entry.isMacApp)) {
-      kept.push(entry);
-    } else {
-      changed = true;
-    }
-  }
-  if (!changed) return cachedExternalEditors;
-  const next = applyExternalEditorsEntries(kept, cachedExternalEditors.probedAt);
-  saveExternalEditorsDiskCache(next);
-  return next;
-}
-
-function scanExternalEditorsFilesystem() {
-  const home = os.homedir();
-  const pathDirs = String(process.env.PATH || '')
-    .split(path.delimiter)
-    .map((s) => s.trim().replace(/^"+|"+$/g, ''))
-    .filter(Boolean);
-  const fsResolvedById = new Map();
-  const pendingWinRegSpecs = [];
-
-  if (process.platform === 'win32') {
-    const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-    const progFiles = process.env.ProgramFiles || 'C:\\Program Files';
-    const progFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    const jbToolboxScripts = path.join(localAppData, 'JetBrains', 'Toolbox', 'scripts');
-
-    const winSearchRoots = [localAppData, path.join(localAppData, 'Programs'), progFiles, progFilesX86];
-    const extraJbDirs = [];
-    for (const parent of [
-      path.join(progFiles, 'JetBrains'),
-      path.join(localAppData, 'Programs'),
-      path.join(localAppData, 'JetBrains')
-    ]) {
-      try {
-        if (!fs.existsSync(parent)) continue;
-        for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
-          if (!entry.isDirectory()) continue;
-          extraJbDirs.push(path.join(parent, entry.name, 'bin'));
-        }
-      } catch {}
-    }
-
-    const searchDirs = Array.from(new Set([...pathDirs, jbToolboxScripts, ...extraJbDirs]));
-    const dirEntriesCache = new Map();
-    const getDirEntriesMap = (dirPath) => {
-      if (dirEntriesCache.has(dirPath)) return dirEntriesCache.get(dirPath);
-      const fileMap = new Map();
-      try {
-        for (const name of fs.readdirSync(dirPath)) {
-          const low = name.toLowerCase();
-          if (!fileMap.has(low)) fileMap.set(low, name);
-        }
-      } catch {}
-      dirEntriesCache.set(dirPath, fileMap);
-      return fileMap;
-    };
-
-    for (const spec of EXTERNAL_EDITOR_SPECS) {
-      let resolvedExe = '';
-
-      for (const dir of searchDirs) {
-        const dirMap = getDirEntriesMap(dir);
-        for (const exeName of spec.winExeNames || []) {
-          const hitDirect = dirMap.get(exeName.toLowerCase());
-          if (hitDirect) {
-            const direct = path.join(dir, hitDirect);
-            if (isExistingRegularFile(direct)) {
-              resolvedExe = direct;
-              break;
-            }
-          }
-          const parentDir = path.dirname(dir);
-          if (parentDir && parentDir !== dir) {
-            const hitParent = getDirEntriesMap(parentDir).get(exeName.toLowerCase());
-            if (hitParent) {
-              const parentExe = path.join(parentDir, hitParent);
-              if (isExistingRegularFile(parentExe)) {
-                resolvedExe = parentExe;
-                break;
-              }
-            }
-          }
-        }
-        if (resolvedExe) break;
-
-        for (const cmdName of spec.winCmdNames || []) {
-          const hitCmd = dirMap.get(cmdName.toLowerCase());
-          if (!hitCmd) continue;
-          const cmdPath = path.join(dir, hitCmd);
-          const extracted = extractExeFromWinCmdWrapper(cmdPath, spec.winExeNames || []);
-          if (extracted) {
-            resolvedExe = extracted;
-            break;
-          }
-        }
-        if (resolvedExe) break;
-      }
-
-      if (!resolvedExe && Array.isArray(spec.winRelPaths)) {
-        for (const rootDir of winSearchRoots) {
-          for (const rel of spec.winRelPaths) {
-            const cand = path.join(rootDir, rel);
-            if (isExistingRegularFile(cand)) {
-              resolvedExe = cand;
-              break;
-            }
-          }
-          if (resolvedExe) break;
-        }
-      }
-
-      if (resolvedExe) {
-        fsResolvedById.set(spec.id, { execPath: resolvedExe, isMacApp: false });
-      } else if (spec.winRegCheck && spec.scheme) {
-        pendingWinRegSpecs.push(spec);
-      }
-    }
-  } else if (process.platform === 'darwin') {
-    for (const spec of EXTERNAL_EDITOR_SPECS) {
-      let resolvedPath = '';
-      let isMacApp = false;
-      for (const rawApp of spec.macApps || []) {
-        const appPath = rawApp.startsWith('~/') ? path.join(home, rawApp.slice(2)) : rawApp;
-        if (!fs.existsSync(appPath)) continue;
-        if (spec.macCliRel) {
-          const cliPath = path.join(appPath, spec.macCliRel);
-          if (isExistingRegularFile(cliPath)) {
-            resolvedPath = cliPath;
-            isMacApp = false;
-            break;
-          }
-        }
-        resolvedPath = appPath;
-        isMacApp = true;
-        break;
-      }
-      if (resolvedPath) {
-        fsResolvedById.set(spec.id, { execPath: resolvedPath, isMacApp });
-      }
-    }
-  } else {
-    const linuxSearchDirs = Array.from(
-      new Set([...pathDirs, '/usr/local/bin', '/usr/bin', '/snap/bin', path.join(home, '.local', 'bin')])
-    );
-    for (const spec of EXTERNAL_EDITOR_SPECS) {
-      let resolvedBin = '';
-      for (const dir of linuxSearchDirs) {
-        for (const binName of spec.linuxBins || []) {
-          const cand = path.join(dir, binName);
-          if (isExistingRegularFile(cand)) {
-            resolvedBin = cand;
-            break;
-          }
-        }
-        if (resolvedBin) break;
-      }
-      if (resolvedBin) {
-        fsResolvedById.set(spec.id, { execPath: resolvedBin, isMacApp: false });
-      }
-    }
-  }
-
-  return { fsResolvedById, pendingWinRegSpecs };
-}
-
-function buildEntriesFromResolvedMaps(fsResolvedById, regResolvedById) {
-  const entries = [];
-  for (const spec of EXTERNAL_EDITOR_SPECS) {
-    const hit = fsResolvedById.get(spec.id) || regResolvedById?.get(spec.id);
-    if (!hit || !hit.execPath) continue;
-    entries.push({
-      id: spec.id,
-      label: spec.label,
-      scheme: spec.scheme,
-      family: spec.family,
-      execPath: hit.execPath,
-      isMacApp: Boolean(hit.isMacApp)
-    });
-  }
-  return entries;
-}
-
-function detectInstalledExternalEditors(opts = {}) {
-  const force = Boolean(opts && opts.force);
-  const now = Date.now();
-  if (
-    !force &&
-    cachedExternalEditors.platform === process.platform &&
-    cachedExternalEditors.probedAt > 0 &&
-    now - cachedExternalEditors.probedAt < EXTERNAL_EDITOR_PROBE_TTL_MS
-  ) {
-    return pruneMissingCachedExternalEditors();
-  }
-  if (!force) {
-    const diskHit = loadExternalEditorsDiskCache(now);
-    if (diskHit) return diskHit;
-  }
-
-  const { fsResolvedById, pendingWinRegSpecs } = scanExternalEditorsFilesystem();
-  const regResolvedById = new Map();
-  for (const spec of pendingWinRegSpecs) {
-    const regExe = probeWin32ProtocolExeSync(spec.scheme);
-    if (regExe) {
-      regResolvedById.set(spec.id, { execPath: regExe, isMacApp: false });
-    }
-  }
-  const next = applyExternalEditorsEntries(buildEntriesFromResolvedMaps(fsResolvedById, regResolvedById), Date.now());
-  saveExternalEditorsDiskCache(next);
-  return next;
-}
-
-async function refreshInstalledExternalEditorsAsync(opts = {}) {
-  const force = Boolean(opts && opts.force);
-  if (externalEditorsRefreshPromise) {
-    return externalEditorsRefreshPromise;
-  }
-  const now = Date.now();
-  if (
-    !force &&
-    cachedExternalEditors.platform === process.platform &&
-    cachedExternalEditors.probedAt > 0 &&
-    now - cachedExternalEditors.probedAt < EXTERNAL_EDITOR_PROBE_TTL_MS
-  ) {
-    return pruneMissingCachedExternalEditors();
-  }
-  if (!force) {
-    const diskHit = loadExternalEditorsDiskCache(now);
-    if (diskHit) return diskHit;
-  }
-
-  const p = (async () => {
-    const { fsResolvedById, pendingWinRegSpecs } = scanExternalEditorsFilesystem();
-    const regResolvedById = new Map();
-    if (pendingWinRegSpecs.length > 0) {
-      const regHits = await Promise.all(
-        pendingWinRegSpecs.map(async (spec) => [spec.id, await probeWin32ProtocolExeAsync(spec.scheme)])
-      );
-      for (const [id, regExe] of regHits) {
-        if (regExe) {
-          regResolvedById.set(id, { execPath: regExe, isMacApp: false });
-        }
-      }
-    }
-    const next = applyExternalEditorsEntries(buildEntriesFromResolvedMaps(fsResolvedById, regResolvedById), Date.now());
-    saveExternalEditorsDiskCache(next);
-    return next;
-  })();
-
-  externalEditorsRefreshPromise = p;
-  try {
-    return await p;
-  } finally {
-    if (externalEditorsRefreshPromise === p) {
-      externalEditorsRefreshPromise = null;
-    }
-  }
-}
-
-function getExternalEditorsBundleState() {
-  const now = Date.now();
-  if (cachedExternalEditors.probedAt === 0 || cachedExternalEditors.platform !== process.platform) {
-    if (!loadExternalEditorsDiskCache(now)) {
-      detectInstalledExternalEditors({ force: true });
-    }
-  } else {
-    pruneMissingCachedExternalEditors();
-    if (!RUN_ONCE && now - cachedExternalEditors.probedAt >= EXTERNAL_EDITOR_PROBE_TTL_MS) {
-      void refreshInstalledExternalEditorsAsync({ force: true });
-    }
-  }
-  return cachedExternalEditors;
-}
-
-function readHostThemeMode() {
-  const fileSig = getFileMtimeSig(HOST_CONFIG_PATH);
-  if (fileSig === cachedHostCfgFileSig) {
-    return cachedHostThemeMode;
-  }
-  cachedHostCfgFileSig = fileSig;
-  if (fileSig === '0:0') {
-    cachedHostThemeMode = null;
-    return null;
-  }
-  try {
-    const hostCfg = readJsonSafe(HOST_CONFIG_PATH, {});
-    const raw = String(hostCfg?.userSettings?.themeMode || '').toUpperCase();
-    if (raw === 'THEME_MODE_DARK') cachedHostThemeMode = 'dark';
-    else if (raw === 'THEME_MODE_LIGHT') cachedHostThemeMode = 'light';
-    else if (raw === 'THEME_MODE_INHERIT') cachedHostThemeMode = 'inherit';
-    else cachedHostThemeMode = null;
-  } catch {
-    cachedHostThemeMode = null;
-  }
-  return cachedHostThemeMode;
-}
-
-// ============================================================================
-// 2.45 Amark 插件按需零耦合联动探针（未安装 Amark 时 0 监听、0 界面痕迹、0 性能开销）
-// ============================================================================
-let cachedAmarkPluginState = { sig: '', installed: false, pluginDataDirs: [] };
-const amarkFocusWatchers = new Map();
-const amarkThemeBridgeCapsDirs = new Set();
-let lastDispatchedAmarkCid = '';
-let lastDispatchedAmarkAt = 0;
-let lastDispatchedCreateReqId = '';
-let lastDispatchedCreateReqAt = 0;
-
-function writeAmarkThemeBridgeCaps(focusDir) {
-  const capsPath = path.join(focusDir, '_theme_bridge_caps.json');
-  const payload = JSON.stringify(
-    {
-      bridge: 'chuanban-antigravity-theme',
-      version: 2,
-      createConversation: true,
-      navigateConversation: true,
-      openAuxPane: true,
-      pid: process.pid,
-      updatedAt: new Date().toISOString()
-    },
-    null,
-    2
-  );
-  const tmpPath = `${capsPath}.${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, payload, 'utf8');
-    try {
-      fs.renameSync(tmpPath, capsPath);
-    } catch {
-      fs.writeFileSync(capsPath, payload, 'utf8');
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {}
-    }
-    amarkThemeBridgeCapsDirs.add(focusDir);
-  } catch {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {}
-  }
-}
-
-function removeAmarkThemeBridgeCaps(focusDir) {
-  amarkThemeBridgeCapsDirs.delete(focusDir);
-  const capsPath = path.join(focusDir, '_theme_bridge_caps.json');
-  try {
-    if (fs.existsSync(capsPath)) {
-      fs.unlinkSync(capsPath);
-    }
-  } catch {}
-}
-
-function clearAllAmarkThemeBridgeCaps() {
-  for (const fDir of Array.from(amarkThemeBridgeCapsDirs)) {
-    removeAmarkThemeBridgeCaps(fDir);
-  }
-}
-
-function broadcastAmarkConversationNav(conversationId, workspaceRoot = '', openAuxPane = false) {
-  const cid = String(conversationId || '').trim();
-  if (!/^[A-Za-z0-9._-]{6,128}$/.test(cid)) return;
-  const now = Date.now();
-  if (cid === lastDispatchedAmarkCid && now - lastDispatchedAmarkAt < 2000) return;
-  lastDispatchedAmarkCid = cid;
-  lastDispatchedAmarkAt = now;
-  const wsName = workspaceRoot
-    ? path.basename(String(workspaceRoot).replace(/[\\/]+$/, ''))
-    : '';
-  const pageEntries = [];
-  for (const [, entry] of attachedTargets.entries()) {
-    if (entry?.hostConfirmed && entry.type === 'page' && entry.send) {
-      pageEntries.push(entry);
-    }
-  }
-  if (pageEntries.length === 0) return;
-  const navOpts = JSON.stringify({
-    workspaceName: wsName,
-    multiWindow: pageEntries.length > 1,
-    openAuxPane: Boolean(openAuxPane)
-  });
-  const expr = `if (typeof window.__ag_navigate_to_conversation === 'function') { window.__ag_navigate_to_conversation(${JSON.stringify(cid)}, ${navOpts}); }`;
-  const tasks = pageEntries.map((entry) =>
-    entry.send('Runtime.evaluate', { expression: expr, returnByValue: false }).catch(() => {})
-  );
-  void Promise.allSettled(tasks);
-}
-
-function broadcastAmarkCreateConversation(req) {
-  if (!req || typeof req !== 'object') return;
-  const requestId = String(req.requestId || '').trim() || `req-${Date.now()}`;
-  const now = Date.now();
-  if (requestId === lastDispatchedCreateReqId && now - lastDispatchedCreateReqAt < 3000) return;
-  lastDispatchedCreateReqId = requestId;
-  lastDispatchedCreateReqAt = now;
-
-  const workspaceRoot = String(req.workspaceRoot || '').trim();
-  const wsName =
-    String(req.workspaceName || '').trim() ||
-    (workspaceRoot ? path.basename(workspaceRoot.replace(/[\\/]+$/, '')) : '');
-  const prompt = typeof req.prompt === 'string' ? req.prompt.slice(0, 32000) : '';
-  const autoSubmit = req.autoSubmit !== false;
-  const openAuxPane = req.openAuxPane !== false;
-
-  const pageEntries = [];
-  for (const [, entry] of attachedTargets.entries()) {
-    if (entry?.hostConfirmed && entry.type === 'page' && entry.send) {
-      pageEntries.push(entry);
-    }
-  }
-  if (pageEntries.length === 0) return;
-
-  const payloadJson = JSON.stringify({
-    requestId,
-    workspaceName: wsName,
-    prompt,
-    autoSubmit,
-    openAuxPane
-  });
-  const optsJson = JSON.stringify({
-    workspaceName: wsName,
-    multiWindow: pageEntries.length > 1
-  });
-  const expr = `if (typeof window.__ag_amark_create_conversation === 'function') { window.__ag_amark_create_conversation(${payloadJson}, ${optsJson}); }`;
-  const tasks = pageEntries.map((entry) =>
-    entry.send('Runtime.evaluate', { expression: expr, returnByValue: false }).catch(() => {})
-  );
-  void Promise.allSettled(tasks);
-}
-
-function consumeAmarkActivatedChatSignal(focusDir) {
-  const sigPath = path.join(focusDir, '_activated_chat.json');
-  try {
-    if (!fs.existsSync(sigPath)) return;
-    const raw = fs.readFileSync(sigPath, 'utf8');
-    try {
-      fs.unlinkSync(sigPath);
-    } catch {}
-    const rec = raw ? JSON.parse(raw) : null;
-    if (!rec || typeof rec !== 'object') return;
-    const ageMs = rec.createdAt ? Date.now() - Date.parse(rec.createdAt) : Infinity;
-    if (ageMs >= -2000 && ageMs <= 12000 && rec.conversationId) {
-      broadcastAmarkConversationNav(
-        rec.conversationId,
-        rec.workspaceRoot || '',
-        Boolean(rec.openAuxPane)
-      );
-    }
-  } catch {}
-}
-
-function consumeAmarkCreateChatSignal(focusDir) {
-  const sigPath = path.join(focusDir, '_create_chat_request.json');
-  try {
-    if (!fs.existsSync(sigPath)) return;
-    const raw = fs.readFileSync(sigPath, 'utf8');
-    try {
-      fs.unlinkSync(sigPath);
-    } catch {}
-    const rec = raw ? JSON.parse(raw) : null;
-    if (!rec || typeof rec !== 'object') return;
-    const ageMs = rec.createdAt ? Date.now() - Date.parse(rec.createdAt) : Infinity;
-    if (ageMs >= -2000 && ageMs <= 15000) {
-      broadcastAmarkCreateConversation(rec);
-    }
-  } catch {}
-}
-
-function syncAmarkFocusWatchers(pluginDataDirs) {
-  const desiredFocusDirs = new Set();
-  for (const baseDir of pluginDataDirs) {
-    const fDir = path.join(baseDir, 'focus');
-    try {
-      if (fs.existsSync(fDir) && fs.statSync(fDir).isDirectory()) {
-        desiredFocusDirs.add(fDir);
-      }
-    } catch {}
-  }
-  for (const [fDir, watcher] of amarkFocusWatchers.entries()) {
-    if (!desiredFocusDirs.has(fDir)) {
-      try {
-        watcher.close();
-      } catch {}
-      amarkFocusWatchers.delete(fDir);
-      removeAmarkThemeBridgeCaps(fDir);
-    }
-  }
-  for (const fDir of Array.from(amarkThemeBridgeCapsDirs)) {
-    if (!desiredFocusDirs.has(fDir)) {
-      removeAmarkThemeBridgeCaps(fDir);
-    }
-  }
-  for (const fDir of desiredFocusDirs) {
-    if (!amarkThemeBridgeCapsDirs.has(fDir)) {
-      writeAmarkThemeBridgeCaps(fDir);
-    }
-    consumeAmarkActivatedChatSignal(fDir);
-    consumeAmarkCreateChatSignal(fDir);
-    if (amarkFocusWatchers.has(fDir)) continue;
-    try {
-      const w = fs.watch(fDir, (_evt, fname) => {
-        if (!fname || fname === '_activated_chat.json') {
-          consumeAmarkActivatedChatSignal(fDir);
-        }
-        if (!fname || fname === '_create_chat_request.json') {
-          consumeAmarkCreateChatSignal(fDir);
-        }
-      });
-      w.on?.('error', () => {
-        try {
-          w.close();
-        } catch {}
-        amarkFocusWatchers.delete(fDir);
-      });
-      w.unref?.();
-      amarkFocusWatchers.set(fDir, w);
-    } catch {}
-  }
-}
-
-function getAmarkPluginBundleState() {
-  const home = os.homedir();
-  const pluginManifest = path.join(home, '.gemini', 'config', 'plugins', 'amark', 'plugin.json');
-  const userCfgPath = path.join(USER_DIR, 'config.json');
-  const mSig = getFileMtimeSig(pluginManifest);
-  const cSig = getFileMtimeSig(HOST_CONFIG_PATH);
-  const uSig = getFileMtimeSig(userCfgPath);
-  const sig = `${mSig}|${cSig}|${uSig}`;
-  if (sig === cachedAmarkPluginState.sig) {
-    if (!RUN_ONCE && !SAFE_MODE && cachedAmarkPluginState.installed) {
-      syncAmarkFocusWatchers(cachedAmarkPluginState.pluginDataDirs);
-    }
-    return cachedAmarkPluginState;
-  }
-  if (mSig === '0:0') {
-    cachedAmarkPluginState = { sig, installed: false, pluginDataDirs: [] };
-    syncAmarkFocusWatchers([]);
-    return cachedAmarkPluginState;
-  }
-  let enabled = true;
-  try {
-    const hostCfg = readJsonSafe(HOST_CONFIG_PATH, {});
-    if (hostCfg?.plugins?.amark?.enabled === false) {
-      enabled = false;
-    }
-    const userCfg = readJsonSafe(userCfgPath, {});
-    if (userCfg?.enabled === false) {
-      enabled = false;
-    }
-  } catch {}
-  const pluginDataDirs = enabled
-    ? [
-        path.join(home, '.gemini', 'antigravity', 'plugin_data', 'amark'),
-        path.join(home, '.gemini', 'antigravity-insiders', 'plugin_data', 'amark')
-      ]
-    : [];
-  cachedAmarkPluginState = { sig, installed: enabled, pluginDataDirs };
-  if (!RUN_ONCE && !SAFE_MODE) {
-    syncAmarkFocusWatchers(pluginDataDirs);
-  }
-  return cachedAmarkPluginState;
-}
-
-function preloadSafeFileInAmark(rawPayload, endpoint = null) {
-  if (typeof rawPayload !== 'string' || rawPayload.length > 4608) {
-    return { ok: false, reason: 'invalid_payload' };
-  }
-  let req;
-  try {
-    req = JSON.parse(rawPayload);
-  } catch {
-    return { ok: false, reason: 'invalid_json' };
-  }
-  const amarkState = getAmarkPluginBundleState();
-  if (!amarkState.installed) {
-    return { ok: false, reason: 'amark_not_installed' };
-  }
-  const fileRes = resolveSafeLocalFileFromUrl(req?.fileUrl, endpoint);
-  if (!fileRes.ok) return fileRes;
-  if (!/\.(?:md|markdown|mdown|mkd|mdx|txt)$/i.test(fileRes.realPath)) {
-    return { ok: false, reason: 'unsupported_extension' };
-  }
-  const rawCid = String(req?.conversationId || '').trim();
-  const validCid = /^[A-Za-z0-9._-]{1,128}$/.test(rawCid) ? rawCid : '';
-  const targetSids = validCid && validCid !== 'default' ? [validCid, 'default'] : ['default'];
-  const payloadStr = JSON.stringify({
-    filePath: fileRes.realPath,
-    forceReplace: true
-  });
-  let wroteAny = false;
-  for (const pDir of amarkState.pluginDataDirs) {
-    const sessionsDir = path.join(pDir, 'sessions');
-    try {
-      if (!fs.existsSync(sessionsDir)) continue;
-      for (const sid of targetSids) {
-        const tmp = path.join(
-          sessionsDir,
-          `${sid}.preload.json.tmp.${process.pid}.${Date.now().toString(36)}`
-        );
-        const dst = path.join(sessionsDir, `${sid}.preload.json`);
-        fs.writeFileSync(tmp, payloadStr, 'utf8');
-        try {
-          fs.renameSync(tmp, dst);
-        } catch (err) {
-          if (err && (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY')) {
-            fs.copyFileSync(tmp, dst);
-            try {
-              fs.unlinkSync(tmp);
-            } catch {}
-          } else {
-            try {
-              fs.unlinkSync(tmp);
-            } catch {}
-            throw err;
-          }
-        }
-        wroteAny = true;
-      }
-    } catch {}
-  }
-  return wroteAny ? { ok: true } : { ok: false, reason: 'write_failed' };
-}
-
-// ============================================================================
-// 2.5 Blink CSS 选择器分桶编译器（消除右端裸 :is() 退化入 universal_rules_ 全局桶 + 静态裁剪异构 OS 分支）
-// ============================================================================
-function splitCssTopLevel(str, sepChar) {
-  const out = [];
-  let cur = '';
-  let p = 0;
-  let b = 0;
-  let q = '';
-  for (let i = 0; i < str.length; i++) {
-    const c = str[i];
-    if (q) {
-      cur += c;
-      if (c === '\\' && i + 1 < str.length) cur += str[++i];
-      else if (c === q) q = '';
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      q = c;
-      cur += c;
-      continue;
-    }
-    if (c === '(') p++;
-    else if (c === ')') p = Math.max(0, p - 1);
-    else if (c === '[') b++;
-    else if (c === ']') b = Math.max(0, b - 1);
-    if (c === sepChar && p === 0 && b === 0) {
-      if (cur.trim()) out.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    cur += c;
-  }
-  if (cur.trim()) out.push(cur.trim());
-  return out;
-}
-
-function consumeCssEscapedIdent(sel, startIdx, allowSlash = false) {
-  let i = startIdx;
-  const n = sel.length;
-  while (i < n) {
-    const ch = sel[i];
-    if (ch === '\\') {
-      i++;
-      if (i < n && /[0-9a-fA-F]/.test(sel[i])) {
-        let hexCount = 0;
-        while (i < n && hexCount < 6 && /[0-9a-fA-F]/.test(sel[i])) {
-          i++;
-          hexCount++;
-        }
-        if (i < n && /\s/.test(sel[i])) i++;
-      } else if (i < n) {
-        i++;
-      }
-      continue;
-    }
-    const code = sel.charCodeAt(i);
-    if (
-      code >= 128 ||
-      /[a-zA-Z0-9_-]/.test(ch) ||
-      (allowSlash && ch === '/')
-    ) {
-      i++;
-      continue;
-    }
-    break;
-  }
-  return i;
-}
-
-function maxSpecificityOfSelectorList(listText) {
-  const subs = splitCssTopLevel(listText, ',');
-  let maxS = [0, 0, 0];
-  for (const sub of subs) {
-    const sp = calcCssSpecificity(sub);
-    if (
-      sp[0] > maxS[0] ||
-      (sp[0] === maxS[0] && sp[1] > maxS[1]) ||
-      (sp[0] === maxS[0] && sp[1] === maxS[1] && sp[2] > maxS[2])
-    ) {
-      maxS = sp;
-    }
-  }
-  return maxS;
-}
-
-function calcCssSpecificity(sel) {
-  let a = 0;
-  let b = 0;
-  let c = 0;
-  let i = 0;
-  const n = sel.length;
-  while (i < n) {
-    const ch = sel[i];
-    if (/\s|>|\+|~|\*/.test(ch)) {
-      i++;
-      continue;
-    }
-    if (ch === '#') {
-      a++;
-      i = consumeCssEscapedIdent(sel, i + 1, false);
-      continue;
-    }
-    if (ch === '.') {
-      b++;
-      i = consumeCssEscapedIdent(sel, i + 1, true);
-      continue;
-    }
-    if (ch === '[') {
-      b++;
-      i++;
-      let q = '';
-      while (i < n) {
-        if (q) {
-          if (sel[i] === '\\') i += 2;
-          else {
-            if (sel[i] === q) q = '';
-            i++;
-          }
-          continue;
-        }
-        if (sel[i] === '"' || sel[i] === "'") {
-          q = sel[i];
-          i++;
-          continue;
-        }
-        if (sel[i] === ']') {
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    if (ch === ':' && sel[i + 1] === ':') {
-      c++;
-      i += 2;
-      let peName = '';
-      while (i < n && /[a-zA-Z0-9_-]/.test(sel[i])) peName += sel[i++];
-      if (sel[i] === '(') {
-        let depth = 1;
-        i++;
-        let inner = '';
-        let q = '';
-        while (i < n && depth > 0) {
-          const cc = sel[i];
-          if (q) {
-            inner += cc;
-            if (cc === '\\' && i + 1 < n) inner += sel[++i];
-            else if (cc === q) q = '';
-            i++;
-            continue;
-          }
-          if (cc === '"' || cc === "'") {
-            q = cc;
-            inner += cc;
-            i++;
-            continue;
-          }
-          if (cc === '(') depth++;
-          else if (cc === ')') {
-            depth--;
-            if (depth === 0) {
-              i++;
-              break;
-            }
-          }
-          inner += cc;
-          i++;
-        }
-        if (peName.toLowerCase() === 'slotted') {
-          const sp = calcCssSpecificity(inner);
-          a += sp[0];
-          b += sp[1];
-          c += sp[2];
-        }
-      }
-      continue;
-    }
-    if (ch === ':') {
-      i++;
-      let name = '';
-      while (i < n && /[a-zA-Z0-9_-]/.test(sel[i])) name += sel[i++];
-      const lname = name.toLowerCase();
-      if (sel[i] === '(') {
-        let depth = 1;
-        i++;
-        let inner = '';
-        let q = '';
-        while (i < n && depth > 0) {
-          const cc = sel[i];
-          if (q) {
-            inner += cc;
-            if (cc === '\\' && i + 1 < n) inner += sel[++i];
-            else if (cc === q) q = '';
-            i++;
-            continue;
-          }
-          if (cc === '"' || cc === "'") {
-            q = cc;
-            inner += cc;
-            i++;
-            continue;
-          }
-          if (cc === '(') depth++;
-          else if (cc === ')') {
-            depth--;
-            if (depth === 0) {
-              i++;
-              break;
-            }
-          }
-          inner += cc;
-          i++;
-        }
-        if (lname === 'where') {
-          // 0 specificity
-        } else if (lname === 'is' || lname === 'not' || lname === 'has') {
-          const maxS = maxSpecificityOfSelectorList(inner);
-          a += maxS[0];
-          b += maxS[1];
-          c += maxS[2];
-        } else if (lname === 'nth-child' || lname === 'nth-last-child') {
-          b++;
-          const ofMatch = inner.match(/^[\s\S]*?\bof\s+([\s\S]+)$/i);
-          if (ofMatch && ofMatch[1]) {
-            const maxS = maxSpecificityOfSelectorList(ofMatch[1]);
-            a += maxS[0];
-            b += maxS[1];
-            c += maxS[2];
-          }
-        } else {
-          b++;
-        }
-      } else if (
-        lname === 'before' ||
-        lname === 'after' ||
-        lname === 'first-line' ||
-        lname === 'first-letter'
-      ) {
-        c++;
-      } else {
-        b++;
-      }
-      continue;
-    }
-    if (/[a-zA-Z]/.test(ch) || sel.charCodeAt(i) >= 128 || ch === '\\') {
-      c++;
-      i = consumeCssEscapedIdent(sel, i, false);
-      continue;
-    }
-    i++;
-  }
-  return [a, b, c];
-}
-
-function cmpCssSpecificity(s1, s2) {
-  return s1[0] - s2[0] || s1[1] - s2[1] || s1[2] - s2[2];
-}
-
-function splitRightmostCompound(sel) {
-  let lastBreak = -1;
-  let p = 0;
-  let b = 0;
-  let q = '';
-  for (let i = 0; i < sel.length; i++) {
-    const c = sel[i];
-    if (q) {
-      if (c === '\\') i++;
-      else if (c === q) q = '';
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      q = c;
-      continue;
-    }
-    if (c === '(') p++;
-    else if (c === ')') p = Math.max(0, p - 1);
-    else if (c === '[') b++;
-    else if (c === ']') b = Math.max(0, b - 1);
-    else if (p === 0 && b === 0 && (/\s/.test(c) || c === '>' || c === '+' || c === '~')) lastBreak = i;
-  }
-  if (lastBreak < 0) return { prefix: '', rightmost: sel.trim() };
-  return { prefix: sel.slice(0, lastBreak + 1), rightmost: sel.slice(lastBreak + 1).trim() };
-}
-
-function hasOuterBlinkBucketAnchor(rm) {
-  let stripped = '';
-  let p = 0;
-  let q = '';
-  for (let i = 0; i < rm.length; i++) {
-    const c = rm[i];
-    if (q) {
-      if (p === 0) stripped += c;
-      if (c === '\\' && i + 1 < rm.length) {
-        const nx = rm[++i];
-        if (p === 0) stripped += nx;
-      } else if (c === q) q = '';
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      q = c;
-      if (p === 0) stripped += c;
-      continue;
-    }
-    if (c === '(') {
-      p++;
-      continue;
-    }
-    if (c === ')') {
-      p = Math.max(0, p - 1);
-      continue;
-    }
-    if (p === 0) stripped += c;
-  }
-  const base = stripped.replace(/::?[a-zA-Z0-9_-]+/g, '').trim();
-  if (!base || base === '*') return false;
-  if (/#[a-zA-Z0-9_\\-]+/.test(base)) return true;
-  if (/\.[a-zA-Z0-9_\\/-]+/.test(base)) return true;
-  if (/^[a-zA-Z][a-zA-Z0-9-]*/.test(base)) return true;
-  const attrs = base.match(/\[[^\]]+\]/g) || [];
-  if (attrs.some((attr) => !/^\[class\*=/.test(attr))) return true;
-  return false;
-}
-
-function hasTopLevelCssCombinator(sel) {
-  const s = sel.trim();
-  let p = 0;
-  let b = 0;
-  let q = '';
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (q) {
-      if (c === '\\') i++;
-      else if (c === q) q = '';
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      q = c;
-      continue;
-    }
-    if (c === '(') p++;
-    else if (c === ')') p = Math.max(0, p - 1);
-    else if (c === '[') b++;
-    else if (c === ']') b = Math.max(0, b - 1);
-    else if (p === 0 && b === 0 && (/\s/.test(c) || c === '>' || c === '+' || c === '~')) return true;
-  }
-  return false;
-}
-
-function makeCssSpecificityPad(da, db, dc) {
-  if (da === 0 && db === 0 && dc === 0) return '';
-  const tagPad = dc > 0 ? Array(dc).fill('ag-s').join(' ') : '';
-  const attrPad = '#__ag_s'.repeat(da) + '.__ag_s'.repeat(db);
-  return `:is(*, ${tagPad + attrPad})`;
-}
-
-function unwrapRightmostIsSelector(sel) {
-  const { prefix, rightmost } = splitRightmostCompound(sel);
-  if (hasOuterBlinkBucketAnchor(rightmost)) return [sel];
-  if (!rightmost.startsWith(':is(')) return [sel];
-  let depth = 0;
-  let q = '';
-  let closeIdx = -1;
-  for (let i = 3; i < rightmost.length; i++) {
-    const c = rightmost[i];
-    if (q) {
-      if (c === '\\') i++;
-      else if (c === q) q = '';
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      q = c;
-      continue;
-    }
-    if (c === '(') depth++;
-    else if (c === ')') {
-      depth--;
-      if (depth === 0) {
-        closeIdx = i;
-        break;
-      }
-    }
-  }
-  if (closeIdx < 0) return [sel];
-  const inner = rightmost.slice(4, closeIdx);
-  const suffix = rightmost.slice(closeIdx + 1);
-  const branches = splitCssTopLevel(inner, ',');
-  const origInnerSpec = calcCssSpecificity(`:is(${inner})`);
-  const fullOrigSpec = calcCssSpecificity(sel);
-  const trimmedPrefix = prefix.trim();
-  const prefixSplitMatch = trimmedPrefix ? prefix.match(/^([\s\S]*?)(\s*[>+~]\s*|\s+)$/) : null;
-
-  const expanded = [];
-  const leftoverMixed = [];
-  for (const br of branches) {
-    // 1) 防 P :is(A B) -> P A B 组合器语义不等价；防伪元素分支后跟垫片语法非法
-    if (
-      (trimmedPrefix && hasTopLevelCssCombinator(br)) ||
-      /::|(?:^|:)(?:before|after|first-line|first-letter)\b/i.test(br)
-    ) {
-      leftoverMixed.push(br);
-      continue;
-    }
-    // 2) 优先直接垫权（保留原前缀）
-    const directBase = `${prefix}${br}${suffix}`;
-    const directSpec = calcCssSpecificity(directBase);
-    const da1 = fullOrigSpec[0] - directSpec[0];
-    const db1 = fullOrigSpec[1] - directSpec[1];
-    const dc1 = fullOrigSpec[2] - directSpec[2];
-    if (da1 >= 0 && db1 >= 0 && dc1 >= 0) {
-      const candidate = `${prefix}${br}${makeCssSpecificityPad(da1, db1, dc1)}${suffix}`;
-      if (cmpCssSpecificity(calcCssSpecificity(candidate), fullOrigSpec) === 0) {
-        for (const sub of unwrapRightmostIsSelector(candidate)) expanded.push(sub);
-        continue;
-      }
-    }
-    // 3) 前缀 :where() 特异性借位法（解决 tag 分支在 .class/:id 混合 :is 中 c 列借位展开，100% 保持原总特异性与匹配语义）
-    if (prefixSplitMatch && prefixSplitMatch[1] && prefixSplitMatch[1].trim()) {
-      const borrowedPrefix = `:where(${prefixSplitMatch[1].trim()})${prefixSplitMatch[2]}`;
-      const borrowedBase = `${borrowedPrefix}${br}${suffix}`;
-      const borrowedSpec = calcCssSpecificity(borrowedBase);
-      const da2 = fullOrigSpec[0] - borrowedSpec[0];
-      const db2 = fullOrigSpec[1] - borrowedSpec[1];
-      const dc2 = fullOrigSpec[2] - borrowedSpec[2];
-      if (da2 >= 0 && db2 >= 0 && dc2 >= 0) {
-        const candidate = `${borrowedPrefix}${br}${makeCssSpecificityPad(da2, db2, dc2)}${suffix}`;
-        if (cmpCssSpecificity(calcCssSpecificity(candidate), fullOrigSpec) === 0) {
-          for (const sub of unwrapRightmostIsSelector(candidate)) expanded.push(sub);
-          continue;
-        }
-      }
-    }
-    leftoverMixed.push(br);
-  }
-  if (leftoverMixed.length > 0) {
-    const tagPad = origInnerSpec[2] > 0 ? Array(origInnerSpec[2]).fill('ag-s').join(' ') : '';
-    const attrPad = '#__ag_s'.repeat(origInnerSpec[0]) + '.__ag_s'.repeat(origInnerSpec[1]);
-    const dummy = tagPad + attrPad;
-    const groupInner = dummy ? [...leftoverMixed, dummy].join(', ') : leftoverMixed.join(', ');
-    expanded.push(`${prefix}:is(${groupInner})${suffix}`);
-  }
-  return expanded;
-}
-
-function optimizeCssForBlinkBuckets(src, targetPlatform = process.platform) {
-  if (!src) return '';
-  const excludeOsList =
-    targetPlatform === 'win32'
-      ? ['darwin']
-      : targetPlatform === 'darwin'
-        ? ['win32']
-        : ['darwin', 'win32'];
-
-  let out = '';
-  let i = 0;
-  const n = src.length;
-  while (i < n) {
-    if (/\s/.test(src[i])) {
-      out += src[i++];
-      continue;
-    }
-    if (src[i] === '/' && src[i + 1] === '*') {
-      const end = src.indexOf('*/', i + 2);
-      if (end < 0) {
-        out += src.slice(i);
-        break;
-      }
-      out += src.slice(i, end + 2);
-      i = end + 2;
-      continue;
-    }
-    let p = 0;
-    let b = 0;
-    let q = '';
-    const start = i;
-    while (i < n) {
-      const ch = src[i];
-      if (q) {
-        if (ch === '\\') i += 2;
-        else {
-          if (ch === q) q = '';
-          i++;
-        }
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        q = ch;
-        i++;
-        continue;
-      }
-      if (ch === '/' && src[i + 1] === '*') {
-        const end = src.indexOf('*/', i + 2);
-        i = end < 0 ? n : end + 2;
-        continue;
-      }
-      if (ch === '(') p++;
-      else if (ch === ')') p = Math.max(0, p - 1);
-      else if (ch === '[') b++;
-      else if (ch === ']') b = Math.max(0, b - 1);
-      else if (p === 0 && b === 0 && (ch === '{' || ch === ';')) break;
-      i++;
-    }
-    const header = src.slice(start, i).trim();
-    if (i >= n) {
-      out += src.slice(start);
-      break;
-    }
-    if (src[i] === ';') {
-      out += src.slice(start, i + 1);
-      i++;
-      continue;
-    }
-    const bodyStart = i;
-    let cDepth = 0;
-    while (i < n) {
-      const ch = src[i];
-      if (q) {
-        if (ch === '\\') i += 2;
-        else {
-          if (ch === q) q = '';
-          i++;
-        }
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        q = ch;
-        i++;
-        continue;
-      }
-      if (ch === '/' && src[i + 1] === '*') {
-        const end = src.indexOf('*/', i + 2);
-        i = end < 0 ? n : end + 2;
-        continue;
-      }
-      if (ch === '{') cDepth++;
-      else if (ch === '}') {
-        cDepth--;
-        if (cDepth === 0) {
-          i++;
-          break;
-        }
-      }
-      i++;
-    }
-    const body = src.slice(bodyStart, i);
-    if (header.startsWith('@media') || header.startsWith('@supports')) {
-      const innerBody = body.slice(1, -1);
-      out += `${header} {${optimizeCssForBlinkBuckets(innerBody, targetPlatform)}}`;
-    } else if (header.startsWith('@') || header === ':root') {
-      out += `${header} ${body}`;
-    } else {
-      const cleanHeader = header.replace(/\/\*[\s\S]*?\*\//g, '');
-      const subs = splitCssTopLevel(cleanHeader, ',');
-      const isExclusivelyExcludedOs = (selectorBranch) => {
-        const t = selectorBranch.trim();
-        for (let k = 0; k < excludeOsList.length; k++) {
-          const tag = `html[data-ag-os="${excludeOsList[k]}"]`;
-          if (t.startsWith(tag)) return true;
-        }
-        if (t.startsWith(':is(')) {
-          let depth = 0;
-          let q = '';
-          let closeIdx = -1;
-          for (let x = 3; x < t.length; x++) {
-            const ch = t[x];
-            if (q) {
-              if (ch === '\\') x++;
-              else if (ch === q) q = '';
-              continue;
-            }
-            if (ch === '"' || ch === "'") {
-              q = ch;
-              continue;
-            }
-            if (ch === '(') depth++;
-            else if (ch === ')') {
-              depth--;
-              if (depth === 0) {
-                closeIdx = x;
-                break;
-              }
-            }
-          }
-          if (closeIdx > 4) {
-            const innerBranches = splitCssTopLevel(t.slice(4, closeIdx), ',');
-            if (
-              innerBranches.length > 0 &&
-              innerBranches.every((ib) =>
-                excludeOsList.some((osName) => ib.trim().startsWith(`html[data-ag-os="${osName}"]`))
-              )
-            ) {
-              return true;
-            }
-          }
-        }
-        return false;
-      };
-      const osFiltered = subs.filter((sub) => !isExclusivelyExcludedOs(sub));
-      if (osFiltered.length === 0) continue;
-      const nextSubs = [];
-      for (const sub of osFiltered) {
-        for (const u of unwrapRightmostIsSelector(sub)) nextSubs.push(u);
-      }
-      out += `${nextSubs.join(',\n')} ${body}`;
-    }
-  }
-  return out;
-}
-
-function rebuildBundleIfNeeded(opts = {}) {
-  const fromUiPersist = !!(opts && opts.fromUiPersist);
-  const coreFiles = [
-    path.join(CORE_DIR, 'theme.css'),
-    path.join(CORE_DIR, 'i18n.json'),
-    path.join(CORE_DIR, 'runtime.js')
-  ];
+function rebuildBundleIfNeeded() {
+  const coreFiles = [path.join(CORE_DIR, 'theme.css'), path.join(CORE_DIR, 'runtime.js')];
   const userFiles = SAFE_MODE
     ? []
-    : [
-        path.join(USER_DIR, 'config.json'),
-        path.join(USER_DIR, 'custom.css'),
-        path.join(USER_DIR, 'i18n.override.json'),
-        path.join(USER_DIR, 'custom.js')
-      ];
+    : [path.join(USER_DIR, 'config.json'), path.join(USER_DIR, 'custom.css'), path.join(USER_DIR, 'custom.js')];
 
-  const hostThemeMode = readHostThemeMode();
-  const editorsState = getExternalEditorsBundleState();
-  const amarkState = getAmarkPluginBundleState();
-  const tokenSidecarInstalled = fs.existsSync(
-    path.join(os.homedir(), '.gemini', 'config', 'plugins', 'chuanban-token-analytics', 'sidecars', 'token_analytics', 'sidecar.json')
-  );
-  const updPreloadSig = !SAFE_MODE ? getUpdateStatusPreloadSig() : 'safe';
-  const preserveUpdateUiDuringCommit = Boolean(RUN_ONCE && !SAFE_MODE && readActiveUpgradeLock().active);
   const sig =
     [...coreFiles, ...userFiles].map(getFileMtimeSig).join('|') +
-    `|hostTheme:${hostThemeMode || ''}|safe:${SAFE_MODE}|cleanup:${FORCE_CLEANUP ? 1 : 0}|cli:${CLI_CHANNEL || ''}|editors:${editorsState.sig}|amark:${amarkState.installed ? 1 : 0}|taSidecar:${tokenSidecarInstalled ? 1 : 0}|upd:${updPreloadSig}|keepUpd:${preserveUpdateUiDuringCommit ? 1 : 0}`;
+    `|safe:${SAFE_MODE}|cleanup:${FORCE_CLEANUP ? 1 : 0}|cli:${CLI_CHANNEL || ''}`;
   if (sig === cachedBundleSig && cachedInjectScript) {
     return false;
   }
@@ -3757,32 +554,26 @@ function rebuildBundleIfNeeded(opts = {}) {
   const userCfg = SAFE_MODE ? {} : readJsonSafe(path.join(USER_DIR, 'config.json'), {});
   const enabled = FORCE_CLEANUP ? false : SAFE_MODE ? true : userCfg.enabled !== false;
   const channel = CLI_CHANNEL || userCfg.channel || 'auto';
-  const preset = SAFE_MODE && activeConfig ? activeConfig.preset : normalizeLightPresetValue(userCfg.preset);
-  const darkPreset =
-    SAFE_MODE && activeConfig ? activeConfig.darkPreset : normalizeDarkPresetValue(userCfg.darkPreset);
-  const rawInstalledLocale = String(userCfg.installedLocale || 'zh-CN').trim() || 'zh-CN';
-  const installedLocale =
-    rawInstalledLocale === 'none' || rawInstalledLocale === 'zh-CN' ? rawInstalledLocale : 'zh-CN';
-  const prevActivePreset = activeConfig ? activeConfig.preset : null;
-  const prevActiveDarkPreset = activeConfig ? activeConfig.darkPreset : null;
-  const prevActiveI18nEnabled = activeConfig?.modules ? activeConfig.modules.i18n !== false : null;
-  if (activeConfig && preset !== prevActivePreset) {
-    targetLightPresets.clear();
-  }
-  if (activeConfig && darkPreset !== prevActiveDarkPreset) {
-    targetDarkPresets.clear();
-  }
   const rawCtxLimit = Number(userCfg.contextLimit);
   const contextLimit = Number.isFinite(rawCtxLimit) && rawCtxLimit > 0 ? rawCtxLimit : 256000;
   const rawCtxOverride = Number(userCfg.contextLimitOverride);
   const contextLimitOverride = Number.isFinite(rawCtxOverride) && rawCtxOverride > 0 ? rawCtxOverride : 0;
   const rawMetricsMode = String(userCfg.metricsMode || 'compact').trim().toLowerCase();
   const metricsMode = rawMetricsMode === 'full' || rawMetricsMode === 'legacy' ? 'full' : 'compact';
+  const rawMetricsLocale = String(userCfg.metricsLocale || '').trim().toLowerCase();
+  const metricsLocale =
+    rawMetricsLocale === 'en' ||
+    rawMetricsLocale === 'en-us' ||
+    (!rawMetricsLocale && String(userCfg.installedLocale || '').trim().toLowerCase() === 'none')
+      ? 'en'
+      : 'zh-CN';
+
   if (
     activeConfig &&
     (contextLimit !== activeConfig.contextLimit ||
       contextLimitOverride !== activeConfig.contextLimitOverride ||
-      metricsMode !== activeConfig.metricsMode)
+      metricsMode !== activeConfig.metricsMode ||
+      metricsLocale !== activeConfig.metricsLocale)
   ) {
     metricsCache.clear();
     lastBestEffortPayloadCache.clear();
@@ -3795,118 +586,43 @@ function rebuildBundleIfNeeded(opts = {}) {
   }
   const modules = Object.assign(
     {
-      i18n: true,
       metrics: true,
-      tokenAnalytics: true,
-      composerWaxSeal: true,
-      perfShield: true,
-      perfShieldContain: false,
-      contextMenu: true,
-      updateCheck: true,
-      deadlockHealer: true,
-      coldBootHealer: true,
-      zoomShortcuts: true,
       cdpAutoRelaunch: true,
       cdpEventDiscovery: true,
-      googleFonts: true,
       customCss: true,
       customJs: true
     },
-    rawModules
+    {
+      ...(typeof rawModules.metrics === 'boolean' ? { metrics: rawModules.metrics } : {}),
+      ...(typeof rawModules.cdpAutoRelaunch === 'boolean' ? { cdpAutoRelaunch: rawModules.cdpAutoRelaunch } : {}),
+      ...(typeof rawModules.cdpEventDiscovery === 'boolean' ? { cdpEventDiscovery: rawModules.cdpEventDiscovery } : {}),
+      ...(typeof rawModules.customCss === 'boolean' ? { customCss: rawModules.customCss } : {}),
+      ...(typeof rawModules.customJs === 'boolean' ? { customJs: rawModules.customJs } : {})
+    }
   );
-  if (SAFE_MODE && activeConfig?.modules && typeof activeConfig.modules.i18n === 'boolean') {
-    modules.i18n = activeConfig.modules.i18n;
-  }
   if (!DatabaseSync) {
     modules.metrics = false;
-    modules.tokenAnalytics = false;
   }
   modules.metricsCapsule = modules.metrics;
 
-  const themeVars = !SAFE_MODE && userCfg.themeVars && typeof userCfg.themeVars === 'object' ? userCfg.themeVars : {};
-  const darkThemeVars =
-    !SAFE_MODE && userCfg.darkThemeVars && typeof userCfg.darkThemeVars === 'object' ? userCfg.darkThemeVars : {};
   const endpoints = resolveActiveChannelEndpoints(channel, userCfg);
-
-  const normalizedSelectors = Object.assign({}, userCfg.selectors || {});
-  if (
-    normalizedSelectors.branchPillInBox &&
-    !String(normalizedSelectors.branchPillInBox).includes('project-branch-picker')
-  ) {
-    delete normalizedSelectors.branchPillInBox;
-  }
-  if (normalizedSelectors.homeGreeting && !String(normalizedSelectors.homeGreeting).includes('home-splash-content')) {
-    delete normalizedSelectors.homeGreeting;
-  }
-  if (
-    typeof normalizedSelectors.excludeI18n === 'string' &&
-    normalizedSelectors.excludeI18n.trim() &&
-    !normalizedSelectors.excludeI18n.includes('.monaco-editor')
-  ) {
-    normalizedSelectors.excludeI18n +=
-      ', .monaco-editor, .monaco-diff-editor, .xterm, [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble, [class*="onyx-key"]';
-  }
-  if (
-    typeof normalizedSelectors.excludeI18n === 'string' &&
-    normalizedSelectors.excludeI18n.trim() &&
-    !normalizedSelectors.excludeI18n.includes('conversation-row-history')
-  ) {
-    normalizedSelectors.excludeI18n +=
-      ', [data-testid="conversation-row-history"] a[href^="/c/"], [data-testid="conversation-row-history"] span.truncate';
-  }
-  if (
-    typeof normalizedSelectors.excludeI18n === 'string' &&
-    normalizedSelectors.excludeI18n.trim() &&
-    !normalizedSelectors.excludeI18n.includes('sidebar-agent-row-')
-  ) {
-    normalizedSelectors.excludeI18n +=
-      ', [data-testid^="sidebar-agent-row-"] span.truncate, [data-testid="sidebar-agent-hover-card-title"], [data-testid="coordinator-hover-card-title"], [data-testid="doc-row-title"], [data-ag-sys-follow-row="1"]';
-  }
-  if (
-    typeof normalizedSelectors.excludeI18n === 'string' &&
-    normalizedSelectors.excludeI18n.trim() &&
-    !normalizedSelectors.excludeI18n.includes('ag-live-metrics-pill')
-  ) {
-    normalizedSelectors.excludeI18n += ', .ag-live-metrics-pill, [data-ag-metrics-pill]';
-  }
-  if (
-    typeof normalizedSelectors.excludeI18n === 'string' &&
-    normalizedSelectors.excludeI18n.trim() &&
-    !normalizedSelectors.excludeI18n.includes('data-uri^=')
-  ) {
-    normalizedSelectors.excludeI18n +=
-      ', [data-uri^="file:"], [data-uri^="vscode-"], a.inline-pill[href^="file:"], a.inline-pill[href^="vscode-"]';
-  }
-  if (
-    typeof normalizedSelectors.excludeI18n === 'string' &&
-    normalizedSelectors.excludeI18n.trim() &&
-    !normalizedSelectors.excludeI18n.includes('ag-token-analytics-panel')
-  ) {
-    normalizedSelectors.excludeI18n +=
-      ', #ag-token-nav-section, #ag-token-analytics-panel, #ag-ta-tooltip, [data-ag-token-ui]';
-  }
-  if (
-    typeof normalizedSelectors.excludeI18n === 'string' &&
-    normalizedSelectors.excludeI18n.trim() &&
-    !normalizedSelectors.excludeI18n.includes('.code-line .line-content')
-  ) {
-    normalizedSelectors.excludeI18n += ', .view-lines, .code-line .line-content, .code-line .token';
-  }
-  if (
-    typeof normalizedSelectors.excludeI18n === 'string' &&
-    normalizedSelectors.excludeI18n.trim() &&
-    !normalizedSelectors.excludeI18n.includes('data-ag-patch-update-row')
-  ) {
-    normalizedSelectors.excludeI18n +=
-      ', [data-ag-patch-update-row="1"], [data-ag-patch-update-drawer="1"], [data-ag-update-nav-dot="1"]';
-  }
-  if (
-    typeof normalizedSelectors.excludeI18n === 'string' &&
-    normalizedSelectors.excludeI18n.trim() &&
-    !normalizedSelectors.excludeI18n.includes('credential-host-chips')
-  ) {
-    normalizedSelectors.excludeI18n +=
-      ', [data-testid^="credential-row-"] [data-testid="credential-scope-display"], [data-testid="credential-host-chips"], [data-testid="chat-credential-card-hosts"], [data-testid="chat-mention-chip"], [data-testid^="chat-mention-option-"], [data-testid="session-speaker-label"], [data-testid="session-ref-title"]';
+  const normalizedSelectors = {};
+  if (userCfg.selectors && typeof userCfg.selectors === 'object') {
+    if (typeof userCfg.selectors.inputBoxId === 'string' && userCfg.selectors.inputBoxId.trim()) {
+      normalizedSelectors.inputBoxId = userCfg.selectors.inputBoxId.trim();
+    }
+    if (
+      typeof userCfg.selectors.branchPillInBox === 'string' &&
+      userCfg.selectors.branchPillInBox.includes('project-branch-picker')
+    ) {
+      normalizedSelectors.branchPillInBox = userCfg.selectors.branchPillInBox;
+    }
+    if (
+      typeof userCfg.selectors.homeGreeting === 'string' &&
+      userCfg.selectors.homeGreeting.includes('home-splash-content')
+    ) {
+      normalizedSelectors.homeGreeting = userCfg.selectors.homeGreeting;
+    }
   }
 
   const DEFAULT_ALLOWED_ORIGINS = [
@@ -3914,28 +630,17 @@ function rebuildBundleIfNeeded(opts = {}) {
     'https://127.0.0.1',
     'http://localhost',
     'https://localhost',
-    'vscode-file://',
-    'plugin://swarm--'
+    'vscode-file://'
   ];
-
-  const tokenPricing =
-    !SAFE_MODE && userCfg.tokenPricing && typeof userCfg.tokenPricing === 'object' && !Array.isArray(userCfg.tokenPricing)
-      ? userCfg.tokenPricing
-      : null;
 
   activeConfig = {
     enabled,
     channel,
-    preset,
-    darkPreset,
-    installedLocale,
     metricsMode,
+    metricsLocale,
     contextLimit,
     contextLimitOverride,
-    tokenPricing,
     modules,
-    themeVars,
-    darkThemeVars,
     selectors: normalizedSelectors,
     allowedOrigins: Array.isArray(userCfg.allowedOrigins)
       ? Array.from(new Set([...DEFAULT_ALLOWED_ORIGINS, ...userCfg.allowedOrigins]))
@@ -3945,142 +650,53 @@ function rebuildBundleIfNeeded(opts = {}) {
 
   const baseCss = readTextSafe(path.join(CORE_DIR, 'theme.css'), '');
   const customCss = !SAFE_MODE && modules.customCss ? readTextSafe(path.join(USER_DIR, 'custom.css'), '') : '';
-
-  const userOverrideDict =
-    installedLocale === 'none' || SAFE_MODE
-      ? {}
-      : normalizeOverrideDict(readJsonSafe(path.join(USER_DIR, 'i18n.override.json'), {}));
-  const i18nOverrideKeys = Object.keys(userOverrideDict);
-
-  const mergedDict =
-    installedLocale === 'none'
-      ? {}
-      : Object.assign({}, readJsonSafe(path.join(CORE_DIR, 'i18n.json'), {}), userOverrideDict);
-
   const customJs = !SAFE_MODE && modules.customJs ? readTextSafe(path.join(USER_DIR, 'custom.js'), '') : '';
   const runtimeTemplate = readTextSafe(path.join(CORE_DIR, 'runtime.js'), '');
-  const installedEditors = editorsState.publicList;
 
-  const { i18n: _omitI18nFromHash, ...hashModules } = modules;
   const hash = crypto
     .createHash('sha256')
     .update(String(enabled))
     .update(runtimeTemplate)
     .update(baseCss)
     .update(customCss)
-    .update(JSON.stringify(mergedDict))
     .update(customJs)
     .update(
       JSON.stringify({
-        installedLocale,
-        i18nOverrideKeys,
         metricsMode,
-        tokenPricing,
-        modules: hashModules,
-        themeVars,
-        darkThemeVars,
-        selectors: activeConfig.selectors,
-        hostThemeMode,
-        installedEditors,
-        amarkInstalled: amarkState.installed,
-        tokenSidecarInstalled
+        metricsLocale,
+        modules,
+        selectors: activeConfig.selectors
       })
     )
     .digest('hex')
     .slice(0, 8);
 
-  if (!fromUiPersist && enabled) {
-    if (prevActivePreset && preset !== prevActivePreset) {
-      broadcastPresetToTargets('light', preset, null);
-    }
-    if (prevActiveDarkPreset && darkPreset !== prevActiveDarkPreset) {
-      broadcastPresetToTargets('dark', darkPreset, null);
-    }
-    if (prevActiveI18nEnabled !== null && (modules.i18n !== false) !== prevActiveI18nEnabled) {
-      broadcastUiLangToTargets(modules.i18n === false ? 'en' : 'target', null);
-    }
-  }
-
   const channelTag = channel === 'insiders' ? 'insiders' : 'stable';
   cachedPatchVersion = `${BASE_VERSION}-${channelTag}-${hash}`;
-
-  const RE_STRIP_TA_CSS = /\/\* __AG_TOKEN_ANALYTICS_CSS_START__ \*\/[\s\S]*?\/\* __AG_TOKEN_ANALYTICS_CSS_END__ \*\//g;
-  const RE_STRIP_TA_JS = /\/\* __AG_TOKEN_ANALYTICS_JS_START__ \*\/[\s\S]*?\/\* __AG_TOKEN_ANALYTICS_JS_END__ \*\//g;
-  const RE_STRIP_CM_CSS = /\/\* __AG_CONTEXT_MENU_CSS_START__ \*\/[\s\S]*?\/\* __AG_CONTEXT_MENU_CSS_END__ \*\//g;
-  const RE_STRIP_CM_JS = /\/\* __AG_CONTEXT_MENU_JS_START__ \*\/[\s\S]*?\/\* __AG_CONTEXT_MENU_JS_END__ \*\//g;
-  const RE_STRIP_PERF_SHIELD_CSS = /\/\* __AG_PERF_SHIELD_CSS_START__ \*\/[\s\S]*?\/\* __AG_PERF_SHIELD_CSS_END__ \*\//g;
-  const RE_STRIP_PERF_SHIELD_CONTAIN_CSS =
-    /\/\* __AG_PERF_SHIELD_CONTAIN_START__ \*\/[\s\S]*?\/\* __AG_PERF_SHIELD_CONTAIN_END__ \*\//g;
-
-  let cssPrePerf = modules.perfShield === false ? baseCss.replace(RE_STRIP_PERF_SHIELD_CSS, '') : baseCss;
-  if (modules.perfShield === false || modules.perfShieldContain !== true) {
-    cssPrePerf = cssPrePerf.replace(RE_STRIP_PERF_SHIELD_CONTAIN_CSS, '');
-  }
-  const optimizedBaseCss = optimizeCssForBlinkBuckets(cssPrePerf, process.platform);
-
-  let pageCss = modules.tokenAnalytics ? optimizedBaseCss : optimizedBaseCss.replace(RE_STRIP_TA_CSS, '');
-  let pageRuntime = modules.tokenAnalytics
-    ? runtimeTemplate
-    : runtimeTemplate.replace(RE_STRIP_TA_JS, '  cleanupTokenAnalyticsDom();');
-  if (modules.contextMenu === false) {
-    pageCss = pageCss.replace(RE_STRIP_CM_CSS, '');
-    pageRuntime = pageRuntime.replace(RE_STRIP_CM_JS, '  cleanupContextMenuDom();');
-  }
 
   const bootPayload = {
     version: cachedPatchVersion,
     platform: process.platform,
-    hostThemeMode,
     enabled,
-    preset,
-    darkPreset,
-    installedLocale,
-    cssText: pageCss,
+    metricsMode,
+    metricsLocale,
+    cssText: baseCss,
     customCss,
-    themeVars,
-    darkThemeVars,
-    i18nDict: mergedDict,
-    i18nOverrideKeys,
     modules,
-    installedEditors,
-    amarkInstalled: amarkState.installed,
-    tokenSidecarInstalled,
-    preserveUpdateUiDuringCommit,
-    updateStatus: modules.updateCheck !== false && !SAFE_MODE ? getPublicUpdateStatus() : null,
-    tokenPricing,
     selectors: activeConfig.selectors,
     config: {
       enabled,
       channel,
-      preset,
-      darkPreset,
-      installedLocale,
+      metricsMode,
+      metricsLocale,
       contextLimit,
       contextLimitOverride,
-      modules,
-      themeVars,
-      darkThemeVars
+      modules
     },
     customJs
   };
 
-  cachedInjectScript = pageRuntime.replace('})(__AG_BOOT_PAYLOAD__);', () => `})(${JSON.stringify(bootPayload)});`);
-
-  // Swarm 等跨进程子 iframe 永不承载设置弹窗或顶层右键菜单，固定裁剪对应 CSS+JS 载荷并保持同一 version 哈希
-  const iframeCss = optimizedBaseCss.replace(RE_STRIP_TA_CSS, '').replace(RE_STRIP_CM_CSS, '');
-  const iframeRuntime = runtimeTemplate.replace(RE_STRIP_TA_JS, '').replace(RE_STRIP_CM_JS, '');
-  const iframeModules = Object.assign({}, modules, { tokenAnalytics: false, contextMenu: false, updateCheck: false });
-  const iframePayload = Object.assign({}, bootPayload, {
-    cssText: iframeCss,
-    installedEditors: [],
-    updateStatus: null,
-    modules: iframeModules,
-    config: Object.assign({}, bootPayload.config, { modules: iframeModules })
-  });
-  cachedIframeInjectScript = iframeRuntime.replace(
-    '})(__AG_BOOT_PAYLOAD__);',
-    () => `})(${JSON.stringify(iframePayload)});`
-  );
+  cachedInjectScript = runtimeTemplate.replace('})(__AG_BOOT_PAYLOAD__);', () => `})(${JSON.stringify(bootPayload)});`);
   cachedBundleSig = sig;
   return true;
 }
@@ -4089,9 +705,6 @@ function rebuildBundleIfNeeded(opts = {}) {
 // 3. 单实例 PID 锁与协作式所有权围栏（防跨周期陈旧锁自杀、防跨完整性双实例并存）
 // ============================================================================
 const attachedTargets = new Map();
-const targetThemeModes = new Map();
-const targetDarkPresets = new Map();
-const targetLightPresets = new Map();
 const targetMetaMap = new Map();
 const skippedNonHostTargets = new Map(); // targetId -> { origin, skippedAt }
 const browserWatchers = new Map(); // `${channel}:${port}` -> { ws, wsUrl, port, channel, endpoint, reconnectAfterMs, closing }
@@ -4280,8 +893,6 @@ function shutdownDaemon(reason, unlinkStopFile = false) {
     } catch {}
   }
   logDaemonEvent(reason);
-  clearAllAmarkThemeBridgeCaps();
-  syncAmarkFocusWatchers([]);
   closeAllBrowserWatchers();
   for (const [, entry] of attachedTargets.entries()) {
     try {
@@ -4291,9 +902,7 @@ function shutdownDaemon(reason, unlinkStopFile = false) {
   attachedTargets.clear();
   attachingTargetIds.clear();
   destroyedWhileAttaching.clear();
-  targetThemeModes.clear();
-  targetDarkPresets.clear();
-  targetLightPresets.clear();
+
   targetMetaMap.clear();
   skippedNonHostTargets.clear();
   process.exit(0);
@@ -4452,8 +1061,7 @@ if (!RUN_ONCE) {
   }
 }
 
-// 确认单实例 PID 锁已由本进程持有（或 --once 单次运行）后，异步刷新外部 IDE 缓存并构建注入 bundle
-await refreshInstalledExternalEditorsAsync();
+// 确认单实例 PID 锁已由本进程持有（或 --once 单次运行）后，构建注入 bundle
 rebuildBundleIfNeeded();
 
 // ============================================================================
@@ -4557,31 +1165,6 @@ const NO_META_RESCAN_LOCAL_MS = 2500;
 const NO_META_RESCAN_UNC_MS = 15000;
 const childMetricsCache = new Map(); // dbPath -> { sig, hasData, calls, totalIn, totalCache, totalOut, totalThink, totalResp }
 const lineageStateByDir = new Map(); // conversationsDir -> dirState
-let zhTitleStatus = { state: 'ok', label: '', detail: '', cmd: '' };
-
-function escapeHtmlSafe(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function setZhTitleStatus(nextState, label = '', detail = '', cmd = '') {
-  if (
-    zhTitleStatus.state === nextState &&
-    zhTitleStatus.label === label &&
-    zhTitleStatus.detail === detail &&
-    zhTitleStatus.cmd === cmd
-  ) {
-    return;
-  }
-  zhTitleStatus = { state: nextState, label, detail, cmd };
-  metricsCache.clear();
-  lastBestEffortPayloadCache.clear();
-  metricsConfigEpoch += 1;
-}
-
 function setChildMetricsCache(dbPath, entry) {
   if (childMetricsCache.has(dbPath)) childMetricsCache.delete(dbPath);
   childMetricsCache.set(dbPath, entry);
@@ -5618,7 +2201,7 @@ function parseConversationMetrics(cascadeId, endpointOrDir, precomputedState = n
   const conversationsDir = path.dirname(dbPath);
   const childSnap =
     precomputedChildSnap || getCompositeChildSnapshot(cascadeId, conversationsDir, state.rawSig || sig);
-  const isEnMetrics = activeConfig.modules?.i18n === false || activeConfig.installedLocale === 'none';
+  const isEnMetrics = activeConfig.metricsLocale === 'en';
   const compositeSig = `${childSnap?.sig || sig}|${isEnMetrics ? 'en' : 'zh'}`;
 
   const cached = metricsCache.get(dbPath);
@@ -5936,21 +2519,7 @@ function parseConversationMetrics(cascadeId, endpointOrDir, precomputedState = n
     const sessionCacheRate = totalIn + totalCache > 0 ? ((totalCache / (totalIn + totalCache)) * 100).toFixed(1) : '0.0';
     const remainCtx = Math.max(0, contextLimitTokens - last.ctx);
 
-    const zhWarnActive =
-      !isEnMetrics &&
-      process.platform === 'darwin' &&
-      (zhTitleStatus.state === 'tcc_blocked' || zhTitleStatus.state === 'stale_inode');
-    const zhWarnInlineHtml = zhWarnActive
-      ? `<span class="ag-sep">·</span><span class="ag-zh-warn-dot" title="${escapeHtmlSafe(zhTitleStatus.label)}">●</span>`
-      : '';
     const subSyncing = isDraining || partialStale;
-    const zhCmdEsc = zhWarnActive && zhTitleStatus.cmd ? escapeHtmlSafe(zhTitleStatus.cmd) : '';
-    const zhCmdRowHtml = zhCmdEsc
-      ? `<div class="ag-tt-warn-cmd-row"><code class="ag-tt-warn-cmd">${zhCmdEsc}</code><button type="button" class="ag-tt-copy-btn" data-ag-copy-cmd="${zhCmdEsc}">复制命令</button></div>`
-      : '';
-    const zhWarnRowHtml = zhWarnActive
-      ? `<div class="ag-tt-warn"><div class="ag-tt-warn-hdr"><span class="ag-tt-warn-lbl">⚠ ${escapeHtmlSafe(zhTitleStatus.label)}</span></div><span class="ag-tt-warn-val">${escapeHtmlSafe(zhTitleStatus.detail)}</span>${zhCmdRowHtml}</div>`
-      : '';
 
     const isFullMetrics = activeConfig.metricsMode === 'full';
     const turnsUnitEn = isSubagentWakeTurns ? (userStepsCount === 1 ? 'wake' : 'wakes') : (userStepsCount === 1 ? 'turn' : 'turns');
@@ -5969,8 +2538,7 @@ function parseConversationMetrics(cascadeId, endpointOrDir, precomputedState = n
         `<span>Ctx ${fmtTok(last.ctx)}/${limitStr} <span class="${ctxClass}">(${ctxPct}%)</span></span>`,
         `<span class="ag-sep">·</span>`,
         `<span>Out ${fmtTok(last.outTok)}</span>`,
-        subInlineHtml,
-        zhWarnInlineHtml
+        subInlineHtml
       ].join('');
 
       const turnOutDetailEn = turnAllThinkUnreported
@@ -6040,8 +2608,7 @@ function parseConversationMetrics(cascadeId, endpointOrDir, precomputedState = n
             `<div class="ag-tt-row"><span class="ag-tt-lbl">压缩水位线</span><span class="ag-tt-val">${fmtTok(last.ctx)} / ${limitStr} (${ctxPct}%) · 距压缩余 ${fmtTok(remainCtx)}</span></div>`,
             `<div class="ag-tt-row"><span class="ag-tt-lbl">累计输入量</span><span class="ag-tt-val">新增 ${fmtTok(totalIn)} + 缓存读取 ${fmtTok(totalCache)} (命中率 ${sessionCacheRate}%)</span></div>`,
             subRowHtml,
-            outputRowHtml,
-            zhWarnRowHtml
+            outputRowHtml
           ].join('');
     } else {
       const clampedPct = Math.max(0, Math.min(100, ctxPct));
@@ -6054,8 +2621,7 @@ function parseConversationMetrics(cascadeId, endpointOrDir, precomputedState = n
         ringSvg,
         `<span class="ag-ring-after">${Math.round(displayTps)} tok/s</span>`,
         `<span class="ag-sep">·</span>`,
-        `<span>${useStream ? 'TTFT' : 'Hold'} ${last.ttft.toFixed(1)}s</span>`,
-        zhWarnInlineHtml
+        `<span>${useStream ? 'TTFT' : 'Hold'} ${last.ttft.toFixed(1)}s</span>`
       ].join('');
 
       const turnDisplayNum = userStepsCount > 0 ? userStepsCount : last.idx + 1;
@@ -6104,8 +2670,7 @@ function parseConversationMetrics(cascadeId, endpointOrDir, precomputedState = n
             `<div class="ag-tt-row ag-tt-row-merged"><span class="ag-tt-lbl">本轮净增</span><span class="ag-tt-compact-right"><span class="ag-tt-val">+${fmtTok(effectiveTurnIn)}</span><span class="ag-tt-cache-tag ag-cache-${lastCacheTier}">缓存率 ${lastCacheRate}%</span></span></div>`,
             compactSplitRowZh,
             `<div class="ag-tt-hdr ag-tt-sec"><span>会话总计</span><span class="ag-tt-hdr-meta">${userStepsCount} ${turnsUnitZh} / ${valid.length} 次调用</span></div>`,
-            `<div class="ag-tt-row ag-tt-row-merged"><span class="ag-tt-bar-group"><span class="ag-tt-ctx-bar"><span class="ag-tt-ctx-fill ${ctxClass}" style="width:${clampedPct}%"></span></span><span class="ag-tt-bar-lbl ag-tt-num-${ctxVolTier}">${fmtTok(last.ctx)}/${limitStr} (${ctxPct}%)</span></span><span class="ag-tt-nowrap"><span class="ag-tt-lbl">全轮次平均缓存 </span><span class="ag-tt-val ag-tt-num-${sessionCacheTier}">${sessionCacheRate}%</span></span></div>`,
-            zhWarnRowHtml
+            `<div class="ag-tt-row ag-tt-row-merged"><span class="ag-tt-bar-group"><span class="ag-tt-ctx-bar"><span class="ag-tt-ctx-fill ${ctxClass}" style="width:${clampedPct}%"></span></span><span class="ag-tt-bar-lbl ag-tt-num-${ctxVolTier}">${fmtTok(last.ctx)}/${limitStr} (${ctxPct}%)</span></span><span class="ag-tt-nowrap"><span class="ag-tt-lbl">全轮次平均缓存 </span><span class="ag-tt-val ag-tt-num-${sessionCacheTier}">${sessionCacheRate}%</span></span></div>`
           ].join('');
     }
 
@@ -6141,157 +2706,8 @@ function parseConversationMetrics(cascadeId, endpointOrDir, precomputedState = n
 // Section 4.5 retired in v6.2.0: full SQLite Token Analytics now runs in native zero-CDP Sidecar plugin.
 
 // ============================================================================
-// 5. CDP 目标发现、WebSocket 会话挂载与热更新推送
+// 5. CDP 目标发现、WebSocket 会话挂载与实时上下文推送
 // ============================================================================
-
-function belongsToParentTarget(entry, parentTargetId, parentChannel) {
-  let curId = entry.parentId || null;
-  if (!curId) {
-    return !parentChannel || entry.endpoint?.channel === parentChannel;
-  }
-  const seen = new Set();
-  while (curId && !seen.has(curId)) {
-    if (curId === parentTargetId) return true;
-    const known = attachedTargets.get(curId);
-    if (known && known.type === 'page') return false;
-    seen.add(curId);
-    curId = targetMetaMap.get(curId)?.parentId || null;
-  }
-  return !parentChannel || entry.endpoint?.channel === parentChannel;
-}
-
-function resolveParentThemeMode(target, endpoint) {
-  let curId = target?.parentId || null;
-  const seen = new Set();
-  while (curId && !seen.has(curId)) {
-    seen.add(curId);
-    if (targetThemeModes.has(curId)) {
-      return targetThemeModes.get(curId);
-    }
-    curId = targetMetaMap.get(curId)?.parentId || null;
-  }
-  const ch = endpoint?.channel || null;
-  for (const [id, entry] of attachedTargets.entries()) {
-    if (
-      entry.hostConfirmed &&
-      entry.type === 'page' &&
-      (!ch || entry.endpoint?.channel === ch) &&
-      targetThemeModes.has(id)
-    ) {
-      return targetThemeModes.get(id);
-    }
-  }
-  return null;
-}
-
-function syncThemeToChildIframes(parentTargetId, mode) {
-  if (!activeConfig.enabled || (mode !== 'dark' && mode !== 'light')) return;
-  const parentEntry = attachedTargets.get(parentTargetId);
-  const parentChannel = parentEntry?.endpoint?.channel || null;
-  for (const [, entry] of attachedTargets.entries()) {
-    if (!entry.hostConfirmed || entry.type !== 'iframe') continue;
-    if (!belongsToParentTarget(entry, parentTargetId, parentChannel)) continue;
-    entry
-      .send('Runtime.evaluate', {
-        expression: `window.__ag_set_host_theme_mode && window.__ag_set_host_theme_mode(${JSON.stringify(mode)})`,
-        returnByValue: false
-      })
-      .catch(() => {});
-    if (entry.updateNewDocScript) {
-      entry.updateNewDocScript().catch(() => {});
-    }
-  }
-}
-
-function resolveParentDarkPreset(target, endpoint) {
-  let curId = target?.parentId || null;
-  const seen = new Set();
-  while (curId && !seen.has(curId)) {
-    seen.add(curId);
-    if (targetDarkPresets.has(curId)) {
-      return targetDarkPresets.get(curId);
-    }
-    curId = targetMetaMap.get(curId)?.parentId || null;
-  }
-  const ch = endpoint?.channel || null;
-  for (const [id, entry] of attachedTargets.entries()) {
-    if (
-      entry.hostConfirmed &&
-      entry.type === 'page' &&
-      (!ch || entry.endpoint?.channel === ch) &&
-      targetDarkPresets.has(id)
-    ) {
-      return targetDarkPresets.get(id);
-    }
-  }
-  return null;
-}
-
-function syncDarkPresetToChildIframes(parentTargetId, rawDarkPreset) {
-  if (!activeConfig.enabled) return;
-  const nextDarkPreset = normalizeDarkPresetValue(rawDarkPreset);
-  targetDarkPresets.set(parentTargetId, nextDarkPreset);
-  const parentEntry = attachedTargets.get(parentTargetId);
-  const parentChannel = parentEntry?.endpoint?.channel || null;
-  for (const [, entry] of attachedTargets.entries()) {
-    if (!entry.hostConfirmed || entry.type !== 'iframe') continue;
-    if (!belongsToParentTarget(entry, parentTargetId, parentChannel)) continue;
-    entry
-      .send('Runtime.evaluate', {
-        expression: `window.__ag_set_host_dark_preset && window.__ag_set_host_dark_preset(${JSON.stringify(nextDarkPreset)})`,
-        returnByValue: false
-      })
-      .catch(() => {});
-    if (entry.updateNewDocScript) {
-      entry.updateNewDocScript().catch(() => {});
-    }
-  }
-}
-
-function resolveParentLightPreset(target, endpoint) {
-  let curId = target?.parentId || null;
-  const seen = new Set();
-  while (curId && !seen.has(curId)) {
-    seen.add(curId);
-    if (targetLightPresets.has(curId)) {
-      return targetLightPresets.get(curId);
-    }
-    curId = targetMetaMap.get(curId)?.parentId || null;
-  }
-  const ch = endpoint?.channel || null;
-  for (const [id, entry] of attachedTargets.entries()) {
-    if (
-      entry.hostConfirmed &&
-      entry.type === 'page' &&
-      (!ch || entry.endpoint?.channel === ch) &&
-      targetLightPresets.has(id)
-    ) {
-      return targetLightPresets.get(id);
-    }
-  }
-  return null;
-}
-
-function syncLightPresetToChildIframes(parentTargetId, rawLightPreset) {
-  if (!activeConfig.enabled) return;
-  const nextLightPreset = normalizeLightPresetValue(rawLightPreset);
-  targetLightPresets.set(parentTargetId, nextLightPreset);
-  const parentEntry = attachedTargets.get(parentTargetId);
-  const parentChannel = parentEntry?.endpoint?.channel || null;
-  for (const [, entry] of attachedTargets.entries()) {
-    if (!entry.hostConfirmed || entry.type !== 'iframe') continue;
-    if (!belongsToParentTarget(entry, parentTargetId, parentChannel)) continue;
-    entry
-      .send('Runtime.evaluate', {
-        expression: `window.__ag_set_host_light_preset && window.__ag_set_host_light_preset(${JSON.stringify(nextLightPreset)})`,
-        returnByValue: false
-      })
-      .catch(() => {});
-    if (entry.updateNewDocScript) {
-      entry.updateNewDocScript().catch(() => {});
-    }
-  }
-}
 
 function getTargetOriginKey(urlStr) {
   const raw = String(urlStr || '').trim();
@@ -6309,7 +2725,6 @@ function getTargetOriginKey(urlStr) {
 
 function isExemptInternalTarget(target) {
   const url = String(target?.url || '');
-  if (target?.type === 'iframe' && url.startsWith('plugin://swarm--')) return true;
   if (url.startsWith('vscode-file://')) return true;
   return false;
 }
@@ -6317,8 +2732,7 @@ function isExemptInternalTarget(target) {
 const HOST_PROBE_EXPRESSION = `(function(){
   try {
     var loc = window.location;
-    var isSwarm = !!(loc && ((loc.protocol === 'plugin:' && /^swarm--/i.test(loc.hostname || '')) || /^plugin:\\/\\/swarm--/i.test(String(loc.href || ''))));
-    if (isSwarm || (loc && loc.protocol === 'vscode-file:')) return 'host';
+    if (loc && loc.protocol === 'vscode-file:') return 'host';
     if (window.__APP_CONFIG__ && window.__APP_CONFIG__.productName === 'antigravity') return 'host';
     if (
       window.electronNative &&
@@ -6369,23 +2783,6 @@ function readPort(portFile) {
 
 function redactTargetLabelForLog(raw) {
   return String(raw || '').replace(/([?&#](?:access_)?token=)[^&#\s)]+/gi, '$1<redacted>');
-}
-
-let lastIframeInjectLogAt = 0;
-let lastIframeInjectLogVer = '';
-let suppressedIframeInjectCount = 0;
-
-function shouldLogIframeTargetLifecycle(patchVer) {
-  const now = Date.now();
-  if (patchVer !== lastIframeInjectLogVer || now - lastIframeInjectLogAt >= 600000) {
-    const extra = suppressedIframeInjectCount > 0 ? ` (+${suppressedIframeInjectCount} routine iframe mounts)` : '';
-    lastIframeInjectLogVer = patchVer;
-    lastIframeInjectLogAt = now;
-    suppressedIframeInjectCount = 0;
-    return { log: true, suffix: extra };
-  }
-  suppressedIframeInjectCount += 1;
-  return { log: false, suffix: '' };
 }
 
 function isExternalNonHostBrowserProduct(browserStr, userAgentStr = '') {
@@ -6537,7 +2934,7 @@ function isCandidateTargetInfo(t, nowMs = Date.now()) {
   if (!id) return false;
   const type = String(t.type || '');
   const url = String(t.url || '');
-  if (!(type === 'page' || (type === 'iframe' && url.startsWith('plugin://swarm--')))) {
+  if (type !== 'page') {
     return false;
   }
   if (url.startsWith('devtools://')) return false;
@@ -6604,9 +3001,7 @@ function handleBrowserTargetDestroyed(rawTargetId) {
       entry.ws?.close();
     } catch {}
   }
-  targetThemeModes.delete(targetId);
-  targetDarkPresets.delete(targetId);
-  targetLightPresets.delete(targetId);
+
   targetMetaMap.delete(targetId);
   skippedNonHostTargets.delete(targetId);
 }
@@ -6799,381 +3194,6 @@ function parseMetricsSubscriptionPayload(rawPayload) {
   return { valid: ids.length > 0, ids };
 }
 
-function resolveWslCandidatePathsForPosixPath(decodedPosixPath, endpoint = null) {
-  if (process.platform !== 'win32') return [];
-  const posix = String(decodedPosixPath || '');
-  if (!posix.startsWith('/') || posix.includes('\0')) return [];
-
-  const mntMatch = posix.match(/^\/mnt\/([a-zA-Z])(?:\/(.*))?$/);
-  if (mntMatch) {
-    const drive = mntMatch[1].toUpperCase();
-    const rest = (mntMatch[2] || '').replace(/\//g, '\\');
-    return [`${drive}:\\${rest}`];
-  }
-
-  if (/^\/(?:\/|[A-Za-z]:(?:\/|$))/.test(posix) || !/^\/[A-Za-z0-9._-]+\/[^\0\r\n]+$/.test(posix)) {
-    return [];
-  }
-
-  const candidateDistros = [];
-  const addDistro = (name) => {
-    const clean = String(name || '').trim();
-    if (!clean || /^docker-desktop/i.test(clean) || !/^[A-Za-z0-9._-]+$/.test(clean)) return;
-    if (!candidateDistros.includes(clean)) candidateDistros.push(clean);
-  };
-
-  if (endpoint && endpoint.portFile) {
-    const wslStatePath = path.join(path.dirname(endpoint.portFile), 'wsl_state.json');
-    const wslState = readJsonSafe(wslStatePath, {});
-    addDistro(wslState?.distro || wslState?.distroName || wslState?.defaultDistro);
-  }
-  addDistro(process.env.ANTIGRAVITY_WSL_DISTRO);
-  for (const d of resolveWslDistrosFromRegistry()) {
-    addDistro(d);
-  }
-  if (candidateDistros.length === 0) return [];
-
-  const runningWsl = resolveRunningWslDistros();
-  const activeDistros = runningWsl.ok
-    ? candidateDistros.filter((d) => runningWsl.distros.has(d.toLowerCase()))
-    : [];
-  if (activeDistros.length === 0) return [];
-
-  const winRel = posix.replace(/\//g, '\\');
-  const out = [];
-  for (const distro of activeDistros) {
-    out.push(`\\\\wsl.localhost\\${distro}${winRel}`);
-    out.push(`\\\\wsl$\\${distro}${winRel}`);
-  }
-  return out;
-}
-
-function resolveSafeLocalFileFromUrl(rawUrl, endpoint = null) {
-  if (typeof rawUrl !== 'string') {
-    return { ok: false, reason: 'invalid_payload_type' };
-  }
-  const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.length > 4096 || /[\0\r\n]/.test(trimmed)) {
-    return { ok: false, reason: 'invalid_payload_format' };
-  }
-
-  let u;
-  try {
-    u = new URL(trimmed);
-  } catch {
-    return { ok: false, reason: 'invalid_url' };
-  }
-  if (u.protocol !== 'file:' || u.username || u.password) {
-    return { ok: false, reason: 'disallowed_scheme_or_auth' };
-  }
-  u.search = '';
-  u.hash = '';
-  u.pathname = u.pathname.replace(/^\/([A-Za-z])%3A(\/|$)/i, '/$1:$2');
-
-  const hostLow = (u.hostname || '').toLowerCase();
-  const candidatePaths = [];
-  if (hostLow === '' || hostLow === 'localhost') {
-    let directPath = '';
-    try {
-      directPath = fileURLToPath(u);
-    } catch {
-      directPath = '';
-    }
-    if (directPath) {
-      candidatePaths.push(directPath);
-    } else if (process.platform === 'win32') {
-      let decoded = '';
-      try {
-        decoded = decodeURIComponent(u.pathname || '');
-      } catch {
-        return { ok: false, reason: 'invalid_uri_encoding' };
-      }
-      if (!decoded || decoded.includes('\0')) {
-        return { ok: false, reason: 'invalid_pathname' };
-      }
-      candidatePaths.push(...resolveWslCandidatePathsForPosixPath(decoded, endpoint));
-    }
-  } else if (
-    process.platform === 'win32' &&
-    (hostLow === 'wsl.localhost' || hostLow === 'wsl$' || hostLow === 'wsl%24')
-  ) {
-    let decoded = '';
-    try {
-      decoded = decodeURIComponent(u.pathname || '');
-    } catch {
-      return { ok: false, reason: 'invalid_uri_encoding' };
-    }
-    if (!/^\/[^/]+\/.+/.test(decoded) || decoded.includes('\0')) {
-      return { ok: false, reason: 'invalid_wsl_unc_path' };
-    }
-    const winRel = decoded.replace(/\//g, '\\');
-    const hosts = hostLow === 'wsl.localhost' ? ['wsl.localhost', 'wsl$'] : ['wsl$', 'wsl.localhost'];
-    for (const h of hosts) {
-      candidatePaths.push(`\\\\${h}${winRel}`);
-    }
-  } else {
-    return { ok: false, reason: 'disallowed_file_host' };
-  }
-
-  if (candidatePaths.length === 0) {
-    return { ok: false, reason: 'no_candidate_path' };
-  }
-
-  let realPath = '';
-  for (const cand of candidatePaths) {
-    if (!cand || typeof cand !== 'string' || cand.includes('\0')) continue;
-    try {
-      realPath = fs.realpathSync(cand);
-      if (realPath) break;
-    } catch {}
-  }
-  if (!realPath) {
-    return { ok: false, reason: 'realpath_failed' };
-  }
-
-  if (!/^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(realPath) || /[\0\r\n]/.test(realPath)) {
-    return { ok: false, reason: 'invalid_resolved_path' };
-  }
-
-  if (process.platform === 'win32' && realPath.replace(/^[A-Za-z]:/, '').includes(':')) {
-    return { ok: false, reason: 'ntfs_ads_forbidden' };
-  }
-
-  let st;
-  try {
-    st = fs.statSync(realPath);
-  } catch {
-    return { ok: false, reason: 'stat_failed' };
-  }
-  if (!st.isFile()) {
-    return { ok: false, reason: 'not_regular_file' };
-  }
-
-  return { ok: true, realPath };
-}
-
-function resolveSafeBrowserPreviewFileUrl(rawPayload, endpoint = null) {
-  const fileRes = resolveSafeLocalFileFromUrl(rawPayload, endpoint);
-  if (!fileRes.ok) return fileRes;
-
-  const { realPath } = fileRes;
-  const ext = path.extname(realPath);
-  if (!BROWSER_PREVIEW_EXT_WHITELIST_RE.test(ext)) {
-    return { ok: false, reason: 'extension_not_allowed', ext };
-  }
-
-  const safeFileUrl = pathToFileURL(realPath).href;
-  if (!safeFileUrl.startsWith('file://') || /[\0\r\n]/.test(safeFileUrl)) {
-    return { ok: false, reason: 'invalid_safe_file_url' };
-  }
-  return { ok: true, realPath, safeFileUrl };
-}
-
-function launchSafeFileUrlInDefaultBrowser(safeFileUrl) {
-  if (!safeFileUrl || typeof safeFileUrl !== 'string') return;
-  if (process.platform === 'win32') {
-    execFile('rundll32.exe', ['url.dll,FileProtocolHandler', safeFileUrl], { windowsHide: true }, () => {});
-  } else if (process.platform === 'darwin') {
-    execFile('open', [safeFileUrl], () => {});
-  } else {
-    execFile('xdg-open', [safeFileUrl], () => {});
-  }
-}
-
-function launchSafeFileInDetectedEditor(rawPayload, endpoint = null) {
-  if (typeof rawPayload !== 'string' || rawPayload.length > 4608) {
-    return { ok: false, reason: 'invalid_payload' };
-  }
-  let req;
-  try {
-    req = JSON.parse(rawPayload);
-  } catch {
-    return { ok: false, reason: 'invalid_json' };
-  }
-  const editorId = typeof req?.id === 'string' ? req.id.trim().toLowerCase() : '';
-  const editors = detectInstalledExternalEditors();
-  const editor = editors.byId.get(editorId);
-  if (!editor || !editor.execPath) {
-    return { ok: false, reason: 'editor_not_installed' };
-  }
-  if (!fs.existsSync(editor.execPath)) {
-    return { ok: false, reason: 'editor_missing_on_disk' };
-  }
-
-  const fileRes = resolveSafeLocalFileFromUrl(req?.fileUrl, endpoint);
-  if (!fileRes.ok) return fileRes;
-
-  const { realPath } = fileRes;
-  const rawLine = Number(req?.line);
-  const line = Number.isInteger(rawLine) && rawLine > 0 && rawLine <= 10000000 ? rawLine : 0;
-
-  let editorArgs;
-  if (editor.family === 'jetbrains') {
-    editorArgs = line > 0 ? ['--line', String(line), realPath] : [realPath];
-  } else if (editor.family === 'zed') {
-    editorArgs = [line > 0 ? `${realPath}:${line}:1` : realPath];
-  } else if (editor.family === 'sublime') {
-    editorArgs = [line > 0 ? `${realPath}:${line}` : realPath];
-  } else {
-    editorArgs = ['--goto', line > 0 ? `${realPath}:${line}:1` : realPath];
-  }
-
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.ELECTRON_RUN_AS_NODE;
-
-  if (process.platform === 'darwin' && editor.isMacApp) {
-    execFile('/usr/bin/open', ['-a', editor.execPath, '--args', ...editorArgs], { env: cleanEnv }, () => {});
-  } else {
-    execFile(editor.execPath, editorArgs, { windowsHide: true, env: cleanEnv }, () => {});
-  }
-  return { ok: true, editorId, realPath, line };
-}
-
-const PRELOAD_CM_HOOK_REV = 3;
-const CM_HOOK_CIRCUIT_BREAKER_TTL_MS = 10 * 60 * 1000;
-const cmHookUnsupportedEndpoints = new Map(); // key: `${channel}:${port}` -> { zeroHits, blockedUntil }
-
-function isCmEndpointCircuitOpen(endpointKey) {
-  const rec = cmHookUnsupportedEndpoints.get(endpointKey);
-  if (!rec) return false;
-  if (rec.blockedUntil > 0 && Date.now() < rec.blockedUntil) return true;
-  if (rec.blockedUntil > 0) cmHookUnsupportedEndpoints.delete(endpointKey);
-  return false;
-}
-
-// Runs inside Electron Isolated Context: unwraps ipcRenderer or owner along prototype chain, installs REV=3 CustomEvent wrapper (with reqId nonce) + mergeLabelsOnly + clean unhook
-const PRELOAD_CM_INSTALLER_EXPR = `(function(cand) {
-  const ipc = cand && typeof cand === 'object'
-    ? (typeof cand.invoke === 'function' && typeof cand.send === 'function' && typeof cand.on === 'function'
-        ? cand
-        : (cand.ipcRenderer && typeof cand.ipcRenderer.invoke === 'function' && typeof cand.ipcRenderer.send === 'function'
-            ? cand.ipcRenderer
-            : null))
-    : null;
-  if (!ipc) return 0;
-  let owner = ipc;
-  while (owner && owner !== Object.prototype && !Object.prototype.hasOwnProperty.call(owner, 'invoke')) {
-    owner = Object.getPrototypeOf(owner);
-  }
-  if (!owner || owner === Object.prototype || typeof owner.invoke !== 'function') return 0;
-  const origInvoke = typeof owner.__ag_orig_invoke === 'function' ? owner.__ag_orig_invoke : owner.invoke;
-  if (typeof owner.__ag_orig_invoke !== 'function') {
-    Object.defineProperty(owner, '__ag_orig_invoke', {
-      value: origInvoke,
-      configurable: true,
-      enumerable: false,
-      writable: false
-    });
-  }
-  function mergeLabelsOnly(origArr, transArr) {
-    if (!Array.isArray(origArr) || !Array.isArray(transArr) || origArr.length !== transArr.length) {
-      return origArr;
-    }
-    let changed = false;
-    const out = new Array(origArr.length);
-    for (let i = 0; i < origArr.length; i++) {
-      const o = origArr[i];
-      const t = transArr[i];
-      if (!o || typeof o !== 'object') {
-        out[i] = o;
-        continue;
-      }
-      if (!t || typeof t !== 'object' || (o.id ?? '') !== (t.id ?? '') || (o.type ?? '') !== (t.type ?? '')) {
-        return origArr;
-      }
-      const nextLabel = typeof t.label === 'string' && typeof o.label === 'string' ? t.label : o.label;
-      let nextSub = o.submenu;
-      if (Array.isArray(o.submenu) && o.submenu.length > 0 && Array.isArray(t.submenu)) {
-        nextSub = mergeLabelsOnly(o.submenu, t.submenu);
-      }
-      if (nextLabel !== o.label || nextSub !== o.submenu) {
-        changed = true;
-        const copy = Object.assign({}, o, { label: nextLabel });
-        if (Array.isArray(o.submenu)) copy.submenu = nextSub;
-        out[i] = copy;
-      } else {
-        out[i] = o;
-      }
-    }
-    return changed ? out : origArr;
-  }
-  let cmReqSeq = 0;
-  const wrapper = function(channel, ...args) {
-    if (
-      channel === 'window:show-context-menu' &&
-      Array.isArray(args[0]) &&
-      args[0].length > 0 &&
-      typeof document !== 'undefined' &&
-      document.documentElement
-    ) {
-      const uiLang = document.documentElement.getAttribute('data-ag-lang');
-      if (uiLang && uiLang !== 'en') {
-        const reqId = 'cm-' + Date.now() + '-' + (++cmReqSeq) + '-' + Math.random().toString(36).slice(2, 8);
-        let resItems = null;
-        const onRes = (ev) => {
-          if (resItems !== null || !ev || typeof ev.detail !== 'string') return;
-          try {
-            const parsedRes = JSON.parse(ev.detail);
-            if (parsedRes && parsedRes.reqId === reqId && Array.isArray(parsedRes.items)) {
-              resItems = parsedRes.items;
-            }
-          } catch (e0) {}
-        };
-        document.addEventListener('__ag_cm_res', onRes);
-        try {
-          document.dispatchEvent(new CustomEvent('__ag_cm_req', { detail: JSON.stringify({ reqId, items: args[0] }) }));
-          if (resItems) {
-            args[0] = mergeLabelsOnly(args[0], resItems);
-          }
-        } catch (e) {
-        } finally {
-          try {
-            document.removeEventListener('__ag_cm_res', onRes);
-          } catch (e2) {}
-        }
-      }
-    }
-    return origInvoke.apply(this, [channel, ...args]);
-  };
-  try {
-    Object.defineProperty(owner, 'invoke', {
-      value: wrapper,
-      writable: true,
-      enumerable: false,
-      configurable: true
-    });
-  } catch (e) {
-    return 0;
-  }
-  if (owner.invoke !== wrapper) return 0;
-  const symIpc = Symbol.for('ag.ipcR');
-  const symUnhook = Symbol.for('ag.unhookCm');
-  Object.defineProperty(globalThis, symIpc, { value: owner, configurable: true, enumerable: false, writable: true });
-  Object.defineProperty(globalThis, symUnhook, {
-    value: function() {
-      try {
-        if (typeof owner.__ag_orig_invoke === 'function') {
-          Object.defineProperty(owner, 'invoke', {
-            value: owner.__ag_orig_invoke,
-            writable: true,
-            enumerable: false,
-            configurable: true
-          });
-        }
-        delete owner.__ag_orig_invoke;
-        delete globalThis.__ag_preload_cm_hook_rev;
-        delete globalThis[symIpc];
-        delete globalThis[symUnhook];
-      } catch (e) {}
-    },
-    configurable: true,
-    enumerable: false,
-    writable: true
-  });
-  globalThis.__ag_preload_cm_hook_rev = ${PRELOAD_CM_HOOK_REV};
-  return 1;
-})`;
-
 function attachTarget(target, endpoint) {
   const wsUrl = target.webSocketDebuggerUrl;
   if (!wsUrl) return Promise.resolve(false);
@@ -7195,9 +3215,6 @@ function attachTarget(target, endpoint) {
           if (attachedTargets.get(target.id)?.ws === ws) {
             attachedTargets.delete(target.id);
           }
-          targetThemeModes.delete(target.id);
-          targetDarkPresets.delete(target.id);
-          targetLightPresets.delete(target.id);
           targetMetaMap.delete(target.id);
           skippedNonHostTargets.delete(target.id);
           try {
@@ -7233,11 +3250,6 @@ function attachTarget(target, endpoint) {
       let bindingsAdded = false;
       let initialAttachDone = false;
       let navDebounceTimer = null;
-      let lastHardReloadAt = 0;
-      let preloadIsolatedContextId = null;
-      let preloadCmHookedContextId = null;
-      let preloadCmHookInFlight = null;
-      const cmHookAttemptsByCtx = new Map(); // ctxId -> { count, nextAllowedAt }
 
       const send = (method, params = {}, timeoutMs = 2500) =>
         new Promise((resolve) => {
@@ -7254,262 +3266,20 @@ function attachTarget(target, endpoint) {
           ws.send(JSON.stringify({ id, method, params }));
         });
 
-      const removePreloadContextMenuHook = async () => {
-        preloadCmHookedContextId = null;
-        const ctxId = preloadIsolatedContextId;
-        if (target.type !== 'page' || ctxId === null || ws.readyState !== WebSocket.OPEN) {
-          return false;
-        }
-        try {
-          await send('Runtime.evaluate', {
-            contextId: ctxId,
-            returnByValue: true,
-            expression: `(function(){ const fn = globalThis[Symbol.for('ag.unhookCm')]; if (typeof fn === 'function') { fn(); return true; } return false; })()`
-          });
-          return true;
-        } catch {
-          return false;
-        }
-      };
-
-      const ensurePreloadContextMenuHook = () => {
-        const endpointKey = `${endpoint.channel}:${endpoint.port}`;
-        if (
-          target.type !== 'page' ||
-          !hostConfirmed ||
-          nonHostSettled ||
-          !activeConfig.enabled ||
-          activeConfig.modules?.i18n === false ||
-          activeConfig.installedLocale === 'none' ||
-          preloadIsolatedContextId === null ||
-          ws.readyState !== WebSocket.OPEN ||
-          isCmEndpointCircuitOpen(endpointKey)
-        ) {
-          return Promise.resolve(false);
-        }
-        if (preloadCmHookedContextId === preloadIsolatedContextId) {
-          return Promise.resolve(true);
-        }
-        if (preloadCmHookInFlight) {
-          return preloadCmHookInFlight;
-        }
-        const ctxId = preloadIsolatedContextId;
-        const attemptRec = cmHookAttemptsByCtx.get(ctxId) || { count: 0, nextAllowedAt: 0 };
-        if (Date.now() < attemptRec.nextAllowedAt) {
-          return Promise.resolve(false);
-        }
-
-        preloadCmHookInFlight = (async () => {
-          const objGroup = `ag-preload-cm-${ctxId}`;
-          try {
-            // Tier 1 (0.3ms, 0 GC): Check existing REV or upgrade in-place via cached Symbol.for('ag.ipcR')
-            const fastRes = await send('Runtime.evaluate', {
-              contextId: ctxId,
-              returnByValue: true,
-              expression: `(function() {
-                if (globalThis.__ag_preload_cm_hook_rev === ${PRELOAD_CM_HOOK_REV}) return 2;
-                const cached = globalThis[Symbol.for('ag.ipcR')];
-                if (cached) return ${PRELOAD_CM_INSTALLER_EXPR}(cached);
-                return 0;
-              })()`
-            });
-            const fastVal = Number(fastRes?.result?.result?.value) || 0;
-            if (fastVal > 0) {
-              preloadCmHookedContextId = ctxId;
-              cmHookAttemptsByCtx.delete(ctxId);
-              cmHookUnsupportedEndpoints.delete(endpointKey);
-              return true;
-            }
-            if (ws.readyState !== WebSocket.OPEN || preloadIsolatedContextId !== ctxId) {
-              return false;
-            }
-
-            // Tier 2 (~5.9ms, 0 GC): Locate ipcRenderer via preload window event listener [[Scopes]]
-            const winRes = await send('Runtime.evaluate', {
-              contextId: ctxId,
-              objectGroup: objGroup,
-              expression: 'window'
-            });
-            const winObjId = winRes?.result?.result?.objectId;
-            if (winObjId) {
-              const listenersRes = await send('DOMDebugger.getEventListeners', { objectId: winObjId });
-              const listeners = listenersRes?.result?.listeners || [];
-              for (const l of listeners) {
-                if (!l?.handler?.objectId) continue;
-                const propsRes = await send('Runtime.getProperties', {
-                  objectId: l.handler.objectId,
-                  ownProperties: false
-                });
-                const scopesProp = (propsRes?.result?.internalProperties || []).find((p) => p.name === '[[Scopes]]');
-                if (!scopesProp?.value?.objectId) continue;
-                const scopesArrRes = await send('Runtime.getProperties', {
-                  objectId: scopesProp.value.objectId,
-                  ownProperties: true
-                });
-                for (const sp of scopesArrRes?.result?.result || []) {
-                  if (!sp?.value?.objectId || sp.value.description === 'Global') continue;
-                  const varsRes = await send('Runtime.getProperties', {
-                    objectId: sp.value.objectId,
-                    ownProperties: true
-                  });
-                  for (const v of varsRes?.result?.result || []) {
-                    if (!v?.value?.objectId) continue;
-                    const installRes = await send('Runtime.callFunctionOn', {
-                      objectId: v.value.objectId,
-                      returnByValue: true,
-                      functionDeclaration: `function() { return ${PRELOAD_CM_INSTALLER_EXPR}(this); }`
-                    });
-                    if (Number(installRes?.result?.result?.value) > 0) {
-                      preloadCmHookedContextId = ctxId;
-                      cmHookAttemptsByCtx.delete(ctxId);
-                      cmHookUnsupportedEndpoints.delete(endpointKey);
-                      return true;
-                    }
-                  }
-                }
-              }
-            }
-
-            if (ws.readyState !== WebSocket.OPEN || preloadIsolatedContextId !== ctxId) {
-              return false;
-            }
-
-            // Tier 3 (Remote SSH window fallback): Runtime.queryObjects with exponential backoff & TTL circuit-breaker
-            const protoRes = await send('Runtime.evaluate', {
-              contextId: ctxId,
-              objectGroup: objGroup,
-              expression: 'Object.prototype'
-            });
-            const protoId = protoRes?.result?.result?.objectId;
-            if (!protoId) {
-              const idx = Math.min(attemptRec.count, 2);
-              attemptRec.count += 1;
-              attemptRec.nextAllowedAt = Date.now() + [5000, 30000, 300000][idx];
-              cmHookAttemptsByCtx.set(ctxId, attemptRec);
-              return false;
-            }
-            const qoRes = await send(
-              'Runtime.queryObjects',
-              {
-                prototypeObjectId: protoId,
-                objectGroup: objGroup
-              },
-              6000
-            );
-            const arrId = qoRes?.result?.objects?.objectId;
-            if (!arrId) {
-              const idx = Math.min(attemptRec.count, 2);
-              attemptRec.count += 1;
-              attemptRec.nextAllowedAt = Date.now() + [5000, 30000, 300000][idx];
-              cmHookAttemptsByCtx.set(ctxId, attemptRec);
-              return false;
-            }
-            const hookRes = await send('Runtime.callFunctionOn', {
-              objectId: arrId,
-              returnByValue: true,
-              functionDeclaration: `function() {
-                const installFn = ${PRELOAD_CM_INSTALLER_EXPR};
-                for (let i = 0; i < this.length; i++) {
-                  const o = this[i];
-                  if (!o || typeof o !== 'object') continue;
-                  try {
-                    if (installFn(o) > 0) return 1;
-                  } catch (e) {}
-                }
-                return 0;
-              }`
-            });
-            const count = Number(hookRes?.result?.result?.value) || 0;
-            if (count > 0) {
-              preloadCmHookedContextId = ctxId;
-              cmHookAttemptsByCtx.delete(ctxId);
-              cmHookUnsupportedEndpoints.delete(endpointKey);
-              return true;
-            }
-            const idx = Math.min(attemptRec.count, 2);
-            attemptRec.count += 1;
-            attemptRec.nextAllowedAt = Date.now() + [5000, 30000, 300000][idx];
-            cmHookAttemptsByCtx.set(ctxId, attemptRec);
-            const epRec = cmHookUnsupportedEndpoints.get(endpointKey) || { zeroHits: 0, blockedUntil: 0 };
-            epRec.zeroHits += 1;
-            if (epRec.zeroHits >= 2) {
-              epRec.blockedUntil = Date.now() + CM_HOOK_CIRCUIT_BREAKER_TTL_MS;
-              console.warn(`[Daemon] Preload IpcRenderer not found on ${endpointKey} (${epRec.zeroHits}x); native context menu i18n paused for 10m.`);
-            }
-            cmHookUnsupportedEndpoints.set(endpointKey, epRec);
-            return false;
-          } catch {
-            const idx = Math.min(attemptRec.count, 2);
-            attemptRec.count += 1;
-            attemptRec.nextAllowedAt = Date.now() + [5000, 30000, 300000][idx];
-            cmHookAttemptsByCtx.set(ctxId, attemptRec);
-            return false;
-          } finally {
-            try {
-              await send('Runtime.releaseObjectGroup', { objectGroup: objGroup });
-            } catch {}
-            preloadCmHookInFlight = null;
-            if (
-              preloadIsolatedContextId !== null &&
-              preloadIsolatedContextId !== ctxId &&
-              preloadCmHookedContextId !== preloadIsolatedContextId
-            ) {
-              queueMicrotask(() => {
-                void ensurePreloadContextMenuHook();
-              });
-            }
-          }
-        })();
-        return preloadCmHookInFlight;
-      };
-
       let newDocQueue = Promise.resolve();
       let lastNewDocSig = '';
-
-      const buildTargetInjectScript = () => {
-        const uiLangVal = activeConfig.modules?.i18n === false ? 'en' : 'target';
-        if (target.type !== 'iframe') {
-          return {
-            script: activeConfig.enabled
-              ? `window.__ag_host_ui_lang=${JSON.stringify(uiLangVal)};\n${cachedInjectScript}`
-              : cachedInjectScript,
-            parentMode: '',
-            parentDarkPreset: '',
-            parentLightPreset: '',
-            uiLangVal
-          };
-        }
-        if (!activeConfig.enabled) {
-          return { script: cachedIframeInjectScript, parentMode: '', parentDarkPreset: '', parentLightPreset: '', uiLangVal };
-        }
-        const parentMode = resolveParentThemeMode(target, endpoint) || '';
-        const parentDarkPreset = resolveParentDarkPreset(target, endpoint) || '';
-        const parentLightPreset = resolveParentLightPreset(target, endpoint) || '';
-        const modeVal = parentMode === 'dark' || parentMode === 'light' ? parentMode : null;
-        const darkVal = isValidDarkPresetName(parentDarkPreset) ? parentDarkPreset : null;
-        const lightVal = parentLightPreset ? normalizeLightPresetValue(parentLightPreset) : null;
-        return {
-          script: `window.__ag_host_theme_mode=${modeVal ? JSON.stringify(modeVal) : 'null'};\nwindow.__ag_host_dark_preset=${darkVal ? JSON.stringify(darkVal) : 'null'};\nwindow.__ag_host_light_preset=${lightVal ? JSON.stringify(lightVal) : 'null'};\nwindow.__ag_host_ui_lang=${JSON.stringify(uiLangVal)};\n${cachedIframeInjectScript}`,
-          parentMode: modeVal || '',
-          parentDarkPreset: darkVal || '',
-          parentLightPreset: lightVal || '',
-          uiLangVal
-        };
-      };
 
       const updateNewDocScript = (force = false) => {
         newDocQueue = newDocQueue
           .then(async () => {
-            const { script, parentMode, parentDarkPreset, parentLightPreset, uiLangVal } = buildTargetInjectScript();
-            const updSig = target.type === 'page' ? getUpdateStatusPreloadSig() : '';
-            const nextSig = `${activeConfig.enabled}|${cachedPatchVersion}|${activeConfig.preset || ''}|${activeConfig.darkPreset || ''}|${uiLangVal || ''}|${parentMode}|${parentDarkPreset || ''}|${parentLightPreset || ''}|${updSig}`;
+            const nextSig = `${activeConfig.enabled}|${cachedPatchVersion}`;
             if (!force && evalScriptId && nextSig === lastNewDocSig) return;
             if (evalScriptId) {
               await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: evalScriptId });
               evalScriptId = null;
             }
             if (activeConfig.enabled) {
-              const addRes = await send('Page.addScriptToEvaluateOnNewDocument', { source: script });
+              const addRes = await send('Page.addScriptToEvaluateOnNewDocument', { source: cachedInjectScript });
               if (addRes?.result?.identifier) {
                 evalScriptId = addRes.result.identifier;
                 lastNewDocSig = nextSig;
@@ -7523,12 +3293,9 @@ function attachTarget(target, endpoint) {
       };
 
       const inject = async () => {
-        if (target.type === 'page') {
-          hasExplicitSubscription = false;
-        }
-        const { script } = buildTargetInjectScript();
+        hasExplicitSubscription = false;
         const res = await send('Runtime.evaluate', {
-          expression: script,
+          expression: cachedInjectScript,
           returnByValue: true
         });
         if (ws.readyState !== WebSocket.OPEN || destroyedWhileAttaching.has(target.id)) {
@@ -7537,66 +3304,27 @@ function attachTarget(target, endpoint) {
         if (res?.error) {
           console.error(`[Daemon] Injection error on ${target.id}:`, res.error.message || res.error);
           return false;
-        } else if (res?.result?.exceptionDetails) {
+        }
+        if (res?.result?.exceptionDetails) {
           console.error(
             `[Daemon] Injection failed on ${target.id}: Script Exception:`,
             res.result.exceptionDetails.exception?.description || res.result.exceptionDetails.text
           );
           return false;
-        } else {
-          if (target.type === 'page') {
-            if (!activeConfig.enabled) {
-              targetThemeModes.delete(target.id);
-              targetDarkPresets.delete(target.id);
-          targetLightPresets.delete(target.id);
-              watchedCascadeIds = [];
-              perCascadeState.clear();
-              if (RUN_ONCE) {
-                await removePreloadContextMenuHook();
-              } else {
-                void removePreloadContextMenuHook();
-              }
-            } else {
-              const resolvedMode = res?.result?.result?.value;
-              if (resolvedMode === 'dark' || resolvedMode === 'light') {
-                const prevMode = targetThemeModes.get(target.id);
-                targetThemeModes.set(target.id, resolvedMode);
-                if (prevMode !== resolvedMode) {
-                  syncThemeToChildIframes(target.id, resolvedMode);
-                }
-              }
-              if (activeConfig.modules?.i18n === false || activeConfig.installedLocale === 'none') {
-                if (RUN_ONCE) {
-                  await removePreloadContextMenuHook();
-                } else {
-                  void removePreloadContextMenuHook();
-                }
-              } else if (RUN_ONCE) {
-                await ensurePreloadContextMenuHook();
-              } else {
-                void ensurePreloadContextMenuHook();
-              }
-            }
-          }
-          if (target.type === 'iframe') {
-            const gate = shouldLogIframeTargetLifecycle(cachedPatchVersion);
-            if (gate.log) {
-              console.log(
-                `[Daemon] Injected (${cachedPatchVersion}) into iframe ${target.id} [${endpoint.channel}]${gate.suffix}`
-              );
-            }
-          } else {
-            console.log(`[Daemon] Injected (${cachedPatchVersion}) into target ${target.id} [${endpoint.channel}]`);
-          }
-          return true;
         }
+        if (!activeConfig.enabled) {
+          watchedCascadeIds = [];
+          perCascadeState.clear();
+        }
+        console.log(`[Daemon] Injected (${cachedPatchVersion}) into target ${target.id} [${endpoint.channel}]`);
+        return true;
       };
 
       let metricsSyncInFlight = null;
       let queuedMetricsSync = null;
 
       const syncMetricsForSessionInner = async (force = false, skipDomEval = false) => {
-        if (target.type === 'iframe' || !DatabaseSync || !activeConfig.modules.metrics || !activeConfig.enabled) return;
+        if (!DatabaseSync || !activeConfig.modules.metrics || !activeConfig.enabled) return;
 
         // 仅在尚未获知前端订阅或强制重同步时向前端发起 Runtime.evaluate，日常靠 __agRequestMetrics 绑定事件实时驱动
         if (!skipDomEval && (!hasExplicitSubscription || force)) {
@@ -7667,7 +3395,6 @@ function attachTarget(target, endpoint) {
             perCascadeState.set(cid, cState);
           }
 
-          // 先在 Node 本地通过 statSync 检查 .db/.db-wal 与子 Agent 复合签名（兼容 Windows WSL 按需懒探测），未变化则 0 WebSocket 通信直接跳过
           const dbState = getDbState(cid, currentEndpoint);
           const conversationsDir = dbState?.dbPath ? path.dirname(dbState.dbPath) : '';
           const childSnap = conversationsDir
@@ -7759,9 +3486,6 @@ function attachTarget(target, endpoint) {
           if (!isAllowedOrigin(currentTargetUrl)) {
             if (attachedTargets.get(target.id)?.ws === ws) {
               attachedTargets.delete(target.id);
-              targetThemeModes.delete(target.id);
-              targetDarkPresets.delete(target.id);
-          targetLightPresets.delete(target.id);
             }
             try {
               ws.close();
@@ -7770,88 +3494,20 @@ function attachTarget(target, endpoint) {
           }
           if (isExemptInternalTarget({ type: target.type, url: currentTargetUrl })) {
             const checkRes = await send('Runtime.evaluate', {
-              expression:
-                '({ ok: window.__ag_patch_version === ' +
-                JSON.stringify(cachedPatchVersion) +
-                ' && (' +
-                JSON.stringify(!activeConfig.enabled) +
-                ' || (window.__ag_body_ready === true && !!document.getElementById("ag-custom-fonts"))), mode: ' +
-                JSON.stringify(target.type === 'iframe' ? 'iframe' : 'page') +
-                ' === "iframe" ? (window.__ag_host_theme_mode || null) : (window.__ag_resolved_theme_mode || null), darkPreset: ' +
-                JSON.stringify(target.type === 'iframe' ? 'iframe' : 'page') +
-                ' === "iframe" ? (window.__ag_host_dark_preset || window.__ag_runtime_dark_preset || (document.documentElement ? document.documentElement.getAttribute("data-ag-dark-preset") : null)) : (document.documentElement ? document.documentElement.getAttribute("data-ag-dark-preset") : null), lightPreset: ' +
-                JSON.stringify(target.type === 'iframe' ? 'iframe' : 'page') +
-                ' === "iframe" ? (window.__ag_host_light_preset || window.__ag_runtime_light_preset || (document.documentElement ? document.documentElement.getAttribute("data-ag-preset") : null)) : (document.documentElement ? document.documentElement.getAttribute("data-ag-preset") : null) })',
+              expression: `window.__ag_patch_version === ${JSON.stringify(cachedPatchVersion)} && (${JSON.stringify(!activeConfig.enabled)} || (window.__ag_body_ready === true && !!document.getElementById("ag-live-metrics-style")))`,
               returnByValue: true
             });
-            const checkVal = checkRes?.result?.result?.value;
-            if (!checkVal || checkVal.ok !== true) {
+            if (checkRes?.result?.result?.value !== true) {
               await inject();
               await syncMetricsForSession(true);
-            } else if (activeConfig.enabled && target.type === 'page') {
-              if (checkVal.mode === 'dark' || checkVal.mode === 'light') {
-                const prevMode = targetThemeModes.get(target.id);
-                targetThemeModes.set(target.id, checkVal.mode);
-                if (prevMode !== checkVal.mode) {
-                  syncThemeToChildIframes(target.id, checkVal.mode);
-                }
-              }
-              if (isValidDarkPresetName(checkVal.darkPreset)) {
-                const prevDarkPreset = targetDarkPresets.get(target.id);
-                targetDarkPresets.set(target.id, checkVal.darkPreset);
-                if (prevDarkPreset !== checkVal.darkPreset) {
-                  syncDarkPresetToChildIframes(target.id, checkVal.darkPreset);
-                }
-              }
-              if (checkVal.lightPreset) {
-                const normLight = normalizeLightPresetValue(checkVal.lightPreset);
-                const prevLightPreset = targetLightPresets.get(target.id);
-                targetLightPresets.set(target.id, normLight);
-                if (prevLightPreset !== normLight) {
-                  syncLightPresetToChildIframes(target.id, normLight);
-                }
-              }
-              void ensurePreloadContextMenuHook();
-            } else if (activeConfig.enabled && target.type === 'iframe') {
-              const parentMode = resolveParentThemeMode(target, endpoint);
-              const parentDarkPreset = resolveParentDarkPreset(target, endpoint);
-              const parentLightPreset = resolveParentLightPreset(target, endpoint);
-              let needNewDocUpdate = !evalScriptId;
-              if (parentMode && checkVal.mode !== parentMode) {
-                await send('Runtime.evaluate', {
-                  expression: `window.__ag_set_host_theme_mode && window.__ag_set_host_theme_mode(${JSON.stringify(parentMode)})`,
-                  returnByValue: false
-                });
-                needNewDocUpdate = true;
-              }
-              if (parentDarkPreset && checkVal.darkPreset !== parentDarkPreset) {
-                await send('Runtime.evaluate', {
-                  expression: `window.__ag_set_host_dark_preset && window.__ag_set_host_dark_preset(${JSON.stringify(parentDarkPreset)})`,
-                  returnByValue: false
-                });
-                needNewDocUpdate = true;
-              }
-              if (parentLightPreset && checkVal.lightPreset !== parentLightPreset) {
-                await send('Runtime.evaluate', {
-                  expression: `window.__ag_set_host_light_preset && window.__ag_set_host_light_preset(${JSON.stringify(parentLightPreset)})`,
-                  returnByValue: false
-                });
-                needNewDocUpdate = true;
-              }
-              if (needNewDocUpdate) {
-                await updateNewDocScript();
-              }
             }
             return;
           }
           const checkRes = await send('Runtime.evaluate', {
             expression: `({
-              injected: window.__ag_patch_version === ${JSON.stringify(cachedPatchVersion)} && (${JSON.stringify(!activeConfig.enabled)} || (window.__ag_body_ready === true && !!document.getElementById("ag-custom-fonts"))),
+              injected: window.__ag_patch_version === ${JSON.stringify(cachedPatchVersion)} && (${JSON.stringify(!activeConfig.enabled)} || (window.__ag_body_ready === true && !!document.getElementById("ag-live-metrics-style"))),
               skipNonHost: window.__ag_skip_non_host === true,
-              kind: ${HOST_PROBE_EXPRESSION},
-              mode: window.__ag_resolved_theme_mode || null,
-              darkPreset: document.documentElement ? document.documentElement.getAttribute("data-ag-dark-preset") : null,
-              lightPreset: document.documentElement ? document.documentElement.getAttribute("data-ag-preset") : null
+              kind: ${HOST_PROBE_EXPRESSION}
             })`,
             returnByValue: true
           });
@@ -7867,33 +3523,8 @@ function attachTarget(target, endpoint) {
           if (state.injected !== true) {
             await inject();
             await syncMetricsForSession(true);
-          } else if (activeConfig.enabled && target.type === 'page') {
-            if (!evalScriptId) {
-              await updateNewDocScript();
-            }
-            if (state.mode === 'dark' || state.mode === 'light') {
-              const prevMode = targetThemeModes.get(target.id);
-              targetThemeModes.set(target.id, state.mode);
-              if (prevMode !== state.mode) {
-                syncThemeToChildIframes(target.id, state.mode);
-              }
-            }
-            if (isValidDarkPresetName(state.darkPreset)) {
-              const prevDarkPreset = targetDarkPresets.get(target.id);
-              targetDarkPresets.set(target.id, state.darkPreset);
-              if (prevDarkPreset !== state.darkPreset) {
-                syncDarkPresetToChildIframes(target.id, state.darkPreset);
-              }
-            }
-            if (state.lightPreset) {
-              const normLight = normalizeLightPresetValue(state.lightPreset);
-              const prevLightPreset = targetLightPresets.get(target.id);
-              targetLightPresets.set(target.id, normLight);
-              if (prevLightPreset !== normLight) {
-                syncLightPresetToChildIframes(target.id, normLight);
-              }
-            }
-            void ensurePreloadContextMenuHook();
+          } else if (activeConfig.enabled && !evalScriptId) {
+            await updateNewDocScript();
           }
         } catch {}
       };
@@ -7946,9 +3577,6 @@ function attachTarget(target, endpoint) {
         }
         if (attachedTargets.get(target.id)?.ws === ws) {
           attachedTargets.delete(target.id);
-          targetThemeModes.delete(target.id);
-          targetDarkPresets.delete(target.id);
-          targetLightPresets.delete(target.id);
         }
         clearTimeout(attachTimeout);
         try {
@@ -7967,21 +3595,10 @@ function attachTarget(target, endpoint) {
         if (entry && entry.ws === ws) {
           entry.hostConfirmed = true;
         }
-        if (target.type !== 'iframe') {
-          markChannelRelaunchCdpConfirmed(endpoint.channel);
-        }
-        if (target.type === 'iframe') {
-          const gate = shouldLogIframeTargetLifecycle(cachedPatchVersion);
-          if (gate.log) {
-            console.log(
-              `[Daemon] Attached iframe: ${target.id} (${redactTargetLabelForLog(target.title || target.url || 'iframe')}) [${endpoint.channel}]${gate.suffix}`
-            );
-          }
-        } else {
-          console.log(
-            `[Daemon] Attached target: ${target.id} (${redactTargetLabelForLog(target.title || 'Untitled')}) [${endpoint.channel}]`
-          );
-        }
+        markChannelRelaunchCdpConfirmed(endpoint.channel);
+        console.log(
+          `[Daemon] Attached target: ${target.id} (${redactTargetLabelForLog(target.title || 'Untitled')}) [${endpoint.channel}]`
+        );
         if (!pageEnabled) {
           pageEnabled = true;
           await send('Page.enable');
@@ -7996,18 +3613,7 @@ function attachTarget(target, endpoint) {
         }
         if (!bindingsAdded) {
           bindingsAdded = true;
-          if (target.type === 'page') {
-            await send('Runtime.addBinding', { name: '__agRequestMetrics' });
-            await send('Runtime.addBinding', { name: '__agRequestHardReload' });
-            await send('Runtime.addBinding', { name: '__agSetDarkPreset' });
-            await send('Runtime.addBinding', { name: '__agSetLightPreset' });
-            await send('Runtime.addBinding', { name: '__agSetUiLang' });
-            await send('Runtime.addBinding', { name: '__agSyncHostThemeMode' });
-            await send('Runtime.addBinding', { name: '__agOpenInBrowser' });
-            await send('Runtime.addBinding', { name: '__agOpenInEditor' });
-            await send('Runtime.addBinding', { name: '__agOpenInAmark' });
-            await send('Runtime.addBinding', { name: '__agUpdateAction' });
-          }
+          await send('Runtime.addBinding', { name: '__agRequestMetrics' });
         }
         if (ws.readyState !== WebSocket.OPEN || nonHostSettled) {
           finishAttach(false);
@@ -8015,9 +3621,7 @@ function attachTarget(target, endpoint) {
         }
         await updateNewDocScript(true);
         const ok = await inject();
-        if (target.type === 'page') {
-          await syncMetricsForSession(true);
-        }
+        await syncMetricsForSession(true);
         initialAttachDone = true;
         clearTimeout(attachTimeout);
         finishAttach(ok);
@@ -8033,9 +3637,6 @@ function attachTarget(target, endpoint) {
           forceFullHttpScanNextTick = true;
           if (attachedTargets.get(target.id)?.ws === ws) {
             attachedTargets.delete(target.id);
-            targetThemeModes.delete(target.id);
-            targetDarkPresets.delete(target.id);
-            targetLightPresets.delete(target.id);
           }
           clearTimeout(attachTimeout);
           try {
@@ -8065,9 +3666,6 @@ function attachTarget(target, endpoint) {
             clearPendingTimer();
             if (attachedTargets.get(target.id)?.ws === ws) {
               attachedTargets.delete(target.id);
-              targetThemeModes.delete(target.id);
-              targetDarkPresets.delete(target.id);
-          targetLightPresets.delete(target.id);
             }
             clearTimeout(attachTimeout);
             try {
@@ -8151,38 +3749,6 @@ function attachTarget(target, endpoint) {
             cb(msg);
             return;
           }
-          if (msg.method === 'Runtime.executionContextCreated') {
-            const ctx = msg.params?.context;
-            if (
-              ctx &&
-              ctx.name === 'Electron Isolated Context' &&
-              ctx.auxData?.isDefault === false &&
-              (!ctx.auxData.frameId || ctx.auxData.frameId === target.id)
-            ) {
-              preloadIsolatedContextId = ctx.id;
-              if (hostConfirmed && target.type === 'page' && activeConfig.enabled) {
-                void ensurePreloadContextMenuHook();
-              }
-            }
-            return;
-          }
-          if (msg.method === 'Runtime.executionContextsCleared') {
-            preloadIsolatedContextId = null;
-            preloadCmHookedContextId = null;
-            cmHookAttemptsByCtx.clear();
-            return;
-          }
-          if (msg.method === 'Runtime.executionContextDestroyed') {
-            const deadId = msg.params?.executionContextId;
-            if (deadId !== undefined) {
-              cmHookAttemptsByCtx.delete(deadId);
-            }
-            if (deadId === preloadIsolatedContextId) {
-              preloadIsolatedContextId = null;
-              preloadCmHookedContextId = null;
-            }
-            return;
-          }
           if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agRequestMetrics') {
             if (!hostConfirmed) return;
             const parsedSub = parseMetricsSubscriptionPayload(msg.params.payload);
@@ -8202,192 +3768,6 @@ function attachTarget(target, endpoint) {
               }
               if (watchedCascadeIds.length > 0) {
                 syncMetricsForSession(true, true);
-              }
-            }
-            return;
-          }
-          if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agSyncHostThemeMode') {
-            if (hostConfirmed && target.type === 'page' && activeConfig.enabled) {
-              const mode = String(msg.params.payload || '').trim();
-              if (mode === 'dark' || mode === 'light') {
-                const prevMode = targetThemeModes.get(target.id);
-                targetThemeModes.set(target.id, mode);
-                if (prevMode !== mode) {
-                  syncThemeToChildIframes(target.id, mode);
-                }
-              }
-            }
-            return;
-          }
-          if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agRequestHardReload') {
-            if (
-              !hostConfirmed ||
-              target.type !== 'page' ||
-              !activeConfig.enabled ||
-              activeConfig.modules.deadlockHealer === false ||
-              activeConfig.modules.coldBootHealer === false
-            ) {
-              return;
-            }
-            const now = Date.now();
-            if (now - lastHardReloadAt < 60000) return;
-            lastHardReloadAt = now;
-            const reason = String(msg.params.payload || 'coldboot-drift').slice(0, 80);
-            console.log(
-              `[Daemon] Cold-boot embedded UI drift detected on target ${target.id} (${reason}), triggering ignoreCache reload`
-            );
-            send('Page.reload', { ignoreCache: true });
-            return;
-          }
-          if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agSetDarkPreset') {
-            if (!hostConfirmed || target.type !== 'page' || !activeConfig.enabled) {
-              return;
-            }
-            const normDark = normalizeDarkPresetValue(msg.params.payload);
-            syncDarkPresetToChildIframes(target.id, normDark);
-            broadcastPresetToTargets('dark', normDark, target.id);
-            if (!SAFE_MODE) {
-              persistDarkPresetToUserConfig(normDark);
-            }
-            return;
-          }
-          if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agSetLightPreset') {
-            if (!hostConfirmed || target.type !== 'page' || !activeConfig.enabled) {
-              return;
-            }
-            const normLight = normalizeLightPresetValue(msg.params.payload);
-            syncLightPresetToChildIframes(target.id, normLight);
-            broadcastPresetToTargets('light', normLight, target.id);
-            if (!SAFE_MODE) {
-              persistLightPresetToUserConfig(normLight);
-            }
-            return;
-          }
-          if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agSetUiLang') {
-            if (!hostConfirmed || target.type !== 'page' || !activeConfig.enabled) {
-              return;
-            }
-            const normLang = normalizeUiLangValue(msg.params.payload);
-            const persistedOk = SAFE_MODE ? true : persistUiLangToUserConfig(normLang, true);
-            if (persistedOk) {
-              broadcastUiLangToTargets(normLang, target.id);
-            }
-            return;
-          }
-          if (
-            msg.method === 'Runtime.bindingCalled' &&
-            (msg.params?.name === '__agOpenInBrowser' ||
-              msg.params?.name === '__agOpenInEditor' ||
-              msg.params?.name === '__agOpenInAmark')
-          ) {
-            if (
-              RUN_ONCE ||
-              !hostConfirmed ||
-              target.type !== 'page' ||
-              !activeConfig.enabled ||
-              activeConfig.modules.contextMenu === false
-            ) {
-              return;
-            }
-            const now = Date.now();
-            if (now - lastOpenExternalActionAt < 350) {
-              return;
-            }
-            lastOpenExternalActionAt = now;
-            if (msg.params.name === '__agOpenInBrowser') {
-              const resolved = resolveSafeBrowserPreviewFileUrl(msg.params.payload, endpoint);
-              if (resolved.ok) {
-                launchSafeFileUrlInDefaultBrowser(resolved.safeFileUrl);
-              }
-            } else if (msg.params.name === '__agOpenInAmark') {
-              preloadSafeFileInAmark(msg.params.payload, endpoint);
-            } else {
-              launchSafeFileInDetectedEditor(msg.params.payload, endpoint);
-            }
-            return;
-          }
-          if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agUpdateAction') {
-            if (
-              RUN_ONCE ||
-              SAFE_MODE ||
-              !hostConfirmed ||
-              target.type !== 'page' ||
-              !activeConfig.enabled ||
-              activeConfig.modules.updateCheck === false
-            ) {
-              return;
-            }
-            let req = {};
-            try {
-              req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
-            } catch {
-              return;
-            }
-            const act = String(req?.action || '').trim();
-            if (act === 'check') {
-              lastUpgradeError = '';
-              void checkForPatchUpdateAsync({ force: true });
-            } else if (act === 'upgrade') {
-              triggerInPlaceHotUpgradeAsync();
-            } else if (act === 'dismiss') {
-              lastUpgradeError = '';
-              const rawVer = String(req?.version || '').trim().replace(/^v/i, '');
-              if (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(rawVer)) {
-                if (!updateCheckState.loaded) readUpdateCacheFromDisk();
-                const statusBefore = getPublicUpdateStatus();
-                const nextCache = {
-                  checkedAt: updateCheckState.checkedAt,
-                  source: updateCheckState.source,
-                  currentVersion: statusBefore.currentVersion,
-                  latestVersion: updateCheckState.latestVersion,
-                  updateAvailable: statusBefore.updateAvailable,
-                  minAntigravityVersion: updateCheckState.minAntigravityVersion,
-                  ...(updateCheckState.minInsidersBuild ? { minInsidersBuild: updateCheckState.minInsidersBuild } : {}),
-                  minNodeVersion: updateCheckState.minNodeVersion,
-                  hostAppVersion: statusBefore.hostAppVersion,
-                  incompatibleHost: statusBefore.incompatibleHost,
-                  incompatibleNode: statusBefore.incompatibleNode,
-                  dismissedVersion: rawVer,
-                  changelog: updateCheckState.changelog,
-                  bundleBytes: updateCheckState.bundleBytes,
-                  releaseUrl: updateCheckState.releaseUrl || UPDATE_OFFICIAL_GH_LATEST_URL
-                };
-                updateCheckState = { loaded: true, ...nextCache };
-                writeUpdateCacheAtomic(nextCache);
-                broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-              }
-            } else if (act === 'clearDismiss') {
-              if (!updateCheckState.loaded) readUpdateCacheFromDisk();
-              const statusBefore = getPublicUpdateStatus();
-              const nextCache = {
-                checkedAt: updateCheckState.checkedAt,
-                source: updateCheckState.source,
-                currentVersion: statusBefore.currentVersion,
-                latestVersion: updateCheckState.latestVersion,
-                updateAvailable: statusBefore.updateAvailable,
-                minAntigravityVersion: updateCheckState.minAntigravityVersion,
-                ...(updateCheckState.minInsidersBuild ? { minInsidersBuild: updateCheckState.minInsidersBuild } : {}),
-                minNodeVersion: updateCheckState.minNodeVersion,
-                hostAppVersion: statusBefore.hostAppVersion,
-                incompatibleHost: statusBefore.incompatibleHost,
-                incompatibleNode: statusBefore.incompatibleNode,
-                dismissedVersion: null,
-                changelog: updateCheckState.changelog,
-                bundleBytes: updateCheckState.bundleBytes,
-                releaseUrl: updateCheckState.releaseUrl || UPDATE_OFFICIAL_GH_LATEST_URL
-              };
-              updateCheckState = { loaded: true, ...nextCache };
-              writeUpdateCacheAtomic(nextCache);
-              broadcastUpdateStatusToTargets(getPublicUpdateStatus());
-            } else if (act === 'openRelease') {
-              const now = Date.now();
-              if (now - lastOpenExternalActionAt < 500) return;
-              lastOpenExternalActionAt = now;
-              const fallbackUrl = isAllowedOfficialReleasePageUrl(updateCheckState.releaseUrl)
-                ? updateCheckState.releaseUrl
-                : UPDATE_OFFICIAL_GH_LATEST_URL;
-              if (!launchSafeHttpsReleaseUrlInDefaultBrowser(req?.url)) {
-                launchSafeHttpsReleaseUrlInDefaultBrowser(fallbackUrl);
               }
             }
             return;
@@ -8433,9 +3813,6 @@ function attachTarget(target, endpoint) {
         pendingCallbacks.clear();
         if (attachedTargets.get(target.id)?.ws === ws) {
           attachedTargets.delete(target.id);
-          targetThemeModes.delete(target.id);
-          targetDarkPresets.delete(target.id);
-          targetLightPresets.delete(target.id);
         }
         finishAttach(false);
       };
@@ -8452,8 +3829,6 @@ function attachTarget(target, endpoint) {
         inject,
         checkAndInject,
         syncMetricsForSession,
-        ensurePreloadContextMenuHook,
-        removePreloadContextMenuHook,
         endpoint,
         get hostConfirmed() {
           return hostConfirmed;
@@ -8497,213 +3872,6 @@ function attachTarget(target, endpoint) {
 
 let isSyncing = false;
 let syncTickCount = 0;
-let lastZhPatchSig = '';
-let isZhPatchRunning = false;
-let isZhStatusProbing = false;
-let hasProbedZhLiveOnce = false;
-let cachedWorkingPython = undefined;
-let zhPatchFailedSig = '';
-let zhPatchFailCount = 0;
-let staleZhHubPids = [];
-
-function probeZhTitleLiveState(pyBin, scriptPath) {
-  if (SAFE_MODE || process.platform !== 'darwin' || isZhStatusProbing || !pyBin || !scriptPath) return;
-  isZhStatusProbing = true;
-  const child = execFile(pyBin, [scriptPath, 'status', '--json'], { timeout: 8000 }, (err, stdout) => {
-    isZhStatusProbing = false;
-    hasProbedZhLiveOnce = true;
-    if (err) return;
-    try {
-      const records = JSON.parse(String(stdout || '').trim());
-      if (!Array.isArray(records) || records.length === 0) return;
-      const activeRecs = records.filter((r) => r && !r.disabled);
-      if (activeRecs.length === 0) {
-        staleZhHubPids = [];
-        setZhTitleStatus('ok');
-        return;
-      }
-      const isPatchedDisk = (r) => String(r?.diskState || '').startsWith('PATCHED');
-      const channelScoped =
-        activeConfig.channel === 'stable'
-          ? activeRecs.filter((r) => !String(r.app || '').includes('Insiders'))
-          : activeConfig.channel === 'insiders'
-            ? activeRecs.filter((r) => String(r.app || '').includes('Insiders'))
-            : activeRecs;
-      const baseRecs = channelScoped.length > 0 ? channelScoped : activeRecs;
-      const runningRecs = baseRecs.filter((r) => Array.isArray(r.hubProcs) && r.hubProcs.length > 0);
-      const relevantRecs = runningRecs.length > 0 ? runningRecs : baseRecs;
-
-      const staleRecs = relevantRecs.filter((r) => isPatchedDisk(r) && r.liveState === 'STALE_RUNNING_INODE');
-      if (staleRecs.length > 0) {
-        const nextStalePids = [];
-        for (const rec of staleRecs) {
-          if (Array.isArray(rec.hubProcs)) {
-            for (const hp of rec.hubProcs) {
-              const p = Number(hp?.pid) || 0;
-              if (p > 0 && hp?.match === false && !nextStalePids.includes(p)) {
-                nextStalePids.push(p);
-              }
-            }
-          }
-        }
-        staleZhHubPids = nextStalePids;
-        setZhTitleStatus(
-          'stale_inode',
-          '中文标题补丁待重载生效',
-          '磁盘补丁已自动修补完毕，但运行中服务仍挂载更新前旧镜像。可在对话空闲时重启客户端，或在终端执行下方命令热重载（热重载会刷新窗口）：',
-          'python3 ~/.gemini/antigravity/scripts/antigravity-zh-title-patch.py reload-hub'
-        );
-        return;
-      }
-      if (relevantRecs.every(isPatchedDisk)) {
-        staleZhHubPids = [];
-        setZhTitleStatus('ok');
-      } else {
-        staleZhHubPids = [];
-        if (zhTitleStatus.state !== 'tcc_blocked') {
-          setZhTitleStatus('unpatched');
-        }
-      }
-    } catch {
-      // 旧版脚本尚不支持 status --json 时静默兼容降级
-    }
-  });
-  try {
-    child.stdin?.end();
-  } catch {}
-}
-
-function resolveWorkingPython3() {
-  if (cachedWorkingPython !== undefined) return cachedWorkingPython;
-  const candidates = [
-    '/opt/homebrew/bin/python3',
-    '/Library/Frameworks/Python.framework/Versions/Current/bin/python3',
-    '/usr/local/bin/python3',
-    'python3'
-  ];
-  for (const bin of candidates) {
-    if (bin.startsWith('/') && !fs.existsSync(bin)) continue;
-    try {
-      const res = spawnSync(bin, ['-c', 'import sys; sys.exit(0)'], {
-        timeout: 3000,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true
-      });
-      if (res.status === 0) {
-        cachedWorkingPython = bin;
-        return bin;
-      }
-    } catch {}
-  }
-  cachedWorkingPython = null;
-  return null;
-}
-
-function ensureZhTitlePatchIfPresent() {
-  if (SAFE_MODE || process.platform !== 'darwin' || isZhPatchRunning) return;
-  const scriptPath = path.join(os.homedir(), '.gemini/antigravity/scripts/antigravity-zh-title-patch.py');
-  if (!fs.existsSync(scriptPath)) return;
-  const disabledMarkerPath = path.join(os.homedir(), '.gemini/antigravity/scripts/backups/zh-title/DISABLED');
-  const lsBins = [
-    '/Applications/Antigravity.app/Contents/Resources/bin/language_server',
-    '/Applications/Antigravity - Insiders.app/Contents/Resources/bin/language_server'
-  ];
-  const computeZhSig = () => {
-    const scriptSig = getFileMtimeSig(scriptPath);
-    const disabledSig = getFileMtimeSig(disabledMarkerPath);
-    const binSig = lsBins
-      .map((p) => {
-        const st = fs.statSync(p, { throwIfNoEntry: false });
-        return st ? `${p}:${st.mtimeMs}:${st.size}` : '';
-      })
-      .join('|');
-    return binSig ? `script:${scriptSig}|disabled:${disabledSig}|${binSig}` : '';
-  };
-  const sig = computeZhSig();
-  if (!sig) return;
-  if (fs.existsSync(disabledMarkerPath)) {
-    lastZhPatchSig = sig;
-    staleZhHubPids = [];
-    setZhTitleStatus('ok');
-    return;
-  }
-  if (sig === lastZhPatchSig) {
-    if (!hasProbedZhLiveOnce) {
-      const pyProbe = resolveWorkingPython3();
-      if (pyProbe) probeZhTitleLiveState(pyProbe, scriptPath);
-    } else if (
-      zhTitleStatus.state === 'stale_inode' &&
-      (staleZhHubPids.length === 0 || !staleZhHubPids.every(isPidAlive))
-    ) {
-      // 仅在旧镜像 language_server PID 退出或变化时重新探测，避免空闲态每 30s 反复读取 ~390MB 二进制
-      const pyProbe = resolveWorkingPython3();
-      if (pyProbe) probeZhTitleLiveState(pyProbe, scriptPath);
-    }
-    return;
-  }
-  if (sig === zhPatchFailedSig && zhPatchFailCount >= 3) return;
-
-  const pyBin = resolveWorkingPython3();
-  if (!pyBin) {
-    zhPatchFailedSig = sig;
-    zhPatchFailCount = 3;
-    console.error('[Daemon] No working python3 interpreter found (Xcode license or PATH issue); skipping zh-title auto-patch.');
-    return;
-  }
-
-  isZhPatchRunning = true;
-  const child = execFile(pyBin, [scriptPath, 'patch', '--auto'], { timeout: 25000 }, (err, stdout, stderr) => {
-    isZhPatchRunning = false;
-    const outStr = String(stdout || '').trim();
-    const errStr = String(stderr || '').trim();
-    if (err) {
-      if (
-        err.code === 3 ||
-        outStr.includes('[PERM_DENIED]') ||
-        /Operation not permitted|PermissionError/i.test(errStr) ||
-        /Operation not permitted|PermissionError/i.test(outStr)
-      ) {
-        zhPatchFailedSig = sig;
-        zhPatchFailCount = 3;
-        setZhTitleStatus(
-          'tcc_blocked',
-          '中文标题补丁待终端授权',
-          '客户端更新后，macOS「App 管理」权限拦截了后台自动修补。请在已授权该权限的终端执行下方命令（可在「系统设置 → 隐私与安全性 → App 管理」为终端开启权限）：',
-          'python3 ~/.gemini/antigravity/scripts/antigravity-zh-title-patch.py patch --reload-hub'
-        );
-        console.log(
-          '[Daemon] zh-title auto-patch skipped (macOS App Management TCC blocks background LaunchAgent write; run `python3 ~/.gemini/antigravity/scripts/antigravity-zh-title-patch.py patch --reload-hub` in an authorized terminal).'
-        );
-        return;
-      }
-      if (zhPatchFailedSig !== sig) {
-        zhPatchFailedSig = sig;
-        zhPatchFailCount = 1;
-      } else {
-        zhPatchFailCount += 1;
-      }
-      console.error(
-        `[Daemon] zh-title auto-patch failed (${zhPatchFailCount}/3): ${err.message} ${errStr}`
-      );
-      return;
-    }
-    zhPatchFailedSig = '';
-    zhPatchFailCount = 0;
-    lastZhPatchSig = computeZhSig();
-    if (outStr.includes('中文标题补丁写入磁盘成功') || outStr.includes('中文标题补丁注入成功')) {
-      console.log('[Daemon] Auto-applied zh-title patch:', outStr.split('\n')[0]);
-    } else if (outStr.includes('DISABLED')) {
-      console.log('[Daemon] zh-title auto-patch skipped (DISABLED marker present).');
-      setZhTitleStatus('ok');
-      return;
-    }
-    probeZhTitleLiveState(pyBin, scriptPath);
-  });
-  try {
-    child.stdin?.end();
-  } catch {}
-}
-
 const fallbackBackoffUntil = new Map();
 let forceFullHttpScanNextTick = false;
 const CDP_RELAUNCH_GUARD_FILE = path.join(os.tmpdir(), 'ag-cdp-relaunch-guard.json');
@@ -10081,7 +5249,6 @@ async function sync() {
   const syncStartMs = Date.now();
   syncTickCount = (syncTickCount + 1) % 6000;
   try {
-    if (syncTickCount % 12 === 1) ensureZhTitlePatchIfPresent();
     if (syncTickCount % 12 === 2) ensureWin32CdpShortcutsIfUpdated(false);
     if (process.platform === 'win32' && syncTickCount % 12 === 3 && attachedTargets.size > 0) {
       void ensureWin32WslProbesWarmAsync(activeConfig.endpoints);
@@ -10101,28 +5268,7 @@ async function sync() {
         }
       }
     }
-    if (cachedExternalEditors.probedAt === 0 || cachedExternalEditors.platform !== process.platform) {
-      await refreshInstalledExternalEditorsAsync();
-    } else if (
-      !RUN_ONCE &&
-      syncTickCount % 12 === 4 &&
-      attachedTargets.size > 0 &&
-      activeConfig?.enabled &&
-      activeConfig?.modules?.contextMenu !== false &&
-      Date.now() - cachedExternalEditors.probedAt >= EXTERNAL_EDITOR_PROBE_TTL_MS
-    ) {
-      await refreshInstalledExternalEditorsAsync({ force: true });
-    }
-    if (!RUN_ONCE && readActiveUpgradeLock().active) {
-      return;
-    }
-    syncUpdateDiskStateIfChanged();
     const bundleChanged = rebuildBundleIfNeeded();
-    if (!activeConfig.enabled) {
-      targetThemeModes.clear();
-      targetDarkPresets.clear();
-      targetLightPresets.clear();
-    }
     if (!isEventDiscoveryEnabled()) {
       closeAllBrowserWatchers();
     }
@@ -10134,7 +5280,6 @@ async function sync() {
     const fullScannedChannels = new Set();
     const reachableChannels = new Set();
     const pendingPages = [];
-    const pendingIframes = [];
     const fastPathPageEntries = [];
 
     const probedPorts = new Set();
@@ -10144,8 +5289,6 @@ async function sync() {
       let activePort = portInfo.port;
       let activeBrowserWsPath = portInfo.browserWsPath;
 
-      // BrowserWatcher 事件流在线时的非心跳拍快路径：跳过每 2.5s 的 HTTP /json/list 全量枚举（削减 83% 轮询 IPC），
-      // 目标创建/销毁由 Target.setDiscoverTargets 毫秒级实时推送，每 6 拍（15s）或配置热更新时仍执行完整 HTTP 对账。
       const liveWatcher =
         !RUN_ONCE && !shouldHeartbeatCheck && isEventDiscoveryEnabled() && activePort
           ? browserWatchers.get(`${endpoint.channel}:${activePort}`)
@@ -10159,7 +5302,7 @@ async function sync() {
           const rs = entry.ws?.readyState;
           if (rs === WebSocket.OPEN || rs === WebSocket.CONNECTING) {
             activeTargetIds.add(id);
-            if (entry.hostConfirmed && entry.type !== 'iframe' && entry.syncMetricsForSession) {
+            if (entry.hostConfirmed && entry.syncMetricsForSession) {
               fastPathPageEntries.push(entry);
             }
           }
@@ -10228,55 +5371,44 @@ async function sync() {
       }
 
       const pages = targets.filter((t) => Boolean(t.webSocketDebuggerUrl) && isCandidateTargetInfo(t, nowMs));
-
       for (const page of pages) {
         activeTargetIds.add(page.id);
-        if (page.type === 'iframe') {
-          pendingIframes.push({ page, endpoint });
-        } else {
-          pendingPages.push({ page, endpoint });
-        }
+        pendingPages.push({ page, endpoint });
       }
     }
 
-    const syncTargetBatch = async (items) => {
-      const attachPromises = [];
-      for (const { page, endpoint } of items) {
-        if (!attachedTargets.has(page.id)) {
-          if (!attachingTargetIds.has(page.id)) {
-            attachPromises.push(attachTarget(page, endpoint));
+    const attachPromises = [];
+    for (const { page, endpoint } of pendingPages) {
+      if (!attachedTargets.has(page.id)) {
+        if (!attachingTargetIds.has(page.id)) {
+          attachPromises.push(attachTarget(page, endpoint));
+        }
+      } else {
+        const entry = attachedTargets.get(page.id);
+        entry.endpoint = endpoint;
+        entry.parentId = page.parentId || entry.parentId || null;
+        entry.updateTargetUrl?.(page.url, page.title);
+        if (entry.hostConfirmed) {
+          if (bundleChanged && entry.updateNewDocScript) {
+            await entry.updateNewDocScript();
           }
-        } else {
-          const entry = attachedTargets.get(page.id);
-          entry.endpoint = endpoint;
-          entry.parentId = page.parentId || entry.parentId || null;
-          entry.updateTargetUrl?.(page.url, page.title);
-          if (entry.hostConfirmed) {
-            if (bundleChanged && entry.updateNewDocScript) {
-              await entry.updateNewDocScript();
-            }
-            if (shouldHeartbeatCheck && entry.checkAndInject) await entry.checkAndInject();
-            if (entry.type !== 'iframe' && entry.syncMetricsForSession) {
-              await entry.syncMetricsForSession(bundleChanged);
-            }
+          if (shouldHeartbeatCheck && entry.checkAndInject) await entry.checkAndInject();
+          if (entry.syncMetricsForSession) {
+            await entry.syncMetricsForSession(bundleChanged);
           }
         }
       }
-      if (attachPromises.length > 0) {
-        await Promise.allSettled(attachPromises);
-      }
-    };
+    }
+    if (attachPromises.length > 0) {
+      await Promise.allSettled(attachPromises);
+    }
 
-    // 先同步宿主 page 目标以获取权威深浅色状态，再同步子 Swarm iframe（确保 --once 与冷启动零闪烁）
-    await syncTargetBatch(pendingPages);
-    await syncTargetBatch(pendingIframes);
     for (const entry of fastPathPageEntries) {
       if (entry.hostConfirmed && entry.ws?.readyState === WebSocket.OPEN && entry.syncMetricsForSession) {
         await entry.syncMetricsForSession(false);
       }
     }
 
-    // 2.33.0+ 冷启动无标记自愈（M2）：按通道独立检测尚未接入 CDP 的通道（即使 stable/insiders 另一通道已连接也不漏检；已连接或空闲通道经 SingletonLock/lockfile 0.01ms 零子进程短路）
     const hasUnreachedConfiguredChannel = activeConfig.endpoints.some(
       (ep) => ep.channelInstalled !== false && !reachableChannels.has(ep.channel)
     );
@@ -10284,7 +5416,6 @@ async function sync() {
       maybeAutoRelaunchColdStartWithoutCdp(reachableChannels);
     }
 
-    // 清理已关闭的目标连接（防竞态误杀：跳过本轮快照开始后由 BrowserWS 新附着的目标）
     for (const [id, entry] of attachedTargets.entries()) {
       if (!activeTargetIds.has(id)) {
         if (entry.attachedAt && entry.attachedAt >= syncStartMs) {
@@ -10294,9 +5425,6 @@ async function sync() {
           entry.ws.close();
         } catch {}
         attachedTargets.delete(id);
-        targetThemeModes.delete(id);
-        targetDarkPresets.delete(id);
-        targetLightPresets.delete(id);
       }
     }
     if (fullScannedChannels.size > 0) {
@@ -10348,12 +5476,4 @@ if (RUN_ONCE) {
   process.exit(0);
 } else {
   setInterval(sync, 2500);
-  if (!SAFE_MODE) {
-    setTimeout(() => {
-      void checkForPatchUpdateAsync({ force: false });
-    }, UPDATE_INITIAL_DELAY_MS).unref();
-    setInterval(() => {
-      void checkForPatchUpdateAsync({ force: false });
-    }, 6 * 60 * 60 * 1000).unref();
-  }
 }
